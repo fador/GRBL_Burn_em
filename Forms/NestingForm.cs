@@ -171,19 +171,25 @@ namespace grbl_burn_em.Forms
             config.OnPartPlaced += OnPartUpdate;
             config.OnLayoutImproved += OnLayoutUpdate;
             config.ProgressChanged += OnProgress;
+            config.StatusChanged += OnStatusUpdate;
 
             try
             {
-                _lblStatus.Text = "Optimizing NFP layout...";
+                _lblStatus.Text = "Preparing shapes...";
                 _finalResults = await config.RunNesting(_inputObjects, _cts.Token);
 
-                if (_finalResults != null && (_cts == null || !_cts.IsCancellationRequested))
+                bool wasCancelled = _cts != null && _cts.IsCancellationRequested;
+                int placedCount = 0;
+                if (_finalResults != null)
                 {
-                    int placedCount = 0;
                     foreach (var r in _finalResults)
                     {
                         if (r.IsPlaced) placedCount++;
                     }
+                }
+
+                if (_finalResults != null && !wasCancelled)
+                {
                     _usedBounds = config.LastUsedBounds;
                     _currentUtilization = config.Utilization;
 
@@ -191,6 +197,17 @@ namespace grbl_burn_em.Forms
                         ? $"Used: {_usedBounds.Width:F1}x{_usedBounds.Height:F1} mm | Util: {_currentUtilization:F1}%"
                         : "Nothing placed inside sheet";
                     _lblStatus.Text = $"Done! Placed {placedCount}/{_inputObjects.Count}\n{usedStr}";
+                    _btnApply.Enabled = true;
+                    _canvas.Invalidate();
+                }
+                else if (wasCancelled && placedCount > 0 && _finalResults != null)
+                {
+                    _usedBounds = config.LastUsedBounds;
+                    _currentUtilization = config.Utilization;
+                    string usedStr = _usedBounds != null
+                        ? $"Used: {_usedBounds.Width:F1}x{_usedBounds.Height:F1} mm | Util: {_currentUtilization:F1}%"
+                        : "";
+                    _lblStatus.Text = $"Stopped early — best layout kept\nPlaced {placedCount}/{_inputObjects.Count} | {usedStr}";
                     _btnApply.Enabled = true;
                     _canvas.Invalidate();
                 }
@@ -213,6 +230,7 @@ namespace grbl_burn_em.Forms
                 config.OnPartPlaced -= OnPartUpdate;
                 config.OnLayoutImproved -= OnLayoutUpdate;
                 config.ProgressChanged -= OnProgress;
+                config.StatusChanged -= OnStatusUpdate;
                 _isRunning = false;
                 _btnStart.Enabled = true;
                 _btnStop.Enabled = false;
@@ -346,43 +364,68 @@ namespace grbl_burn_em.Forms
 
         private void OnPartUpdate(Polygon p)
         {
-            if (this.IsDisposed) return;
-            this.BeginInvoke((Action)(() =>
+            if (this.IsDisposed || !this.IsHandleCreated) return;
+            try
             {
-                lock (_visualPolygons)
+                this.BeginInvoke((Action)(() =>
                 {
-                    _visualPolygons.Add(p);
-                }
-                _canvas.Invalidate();
-            }));
+                    if (this.IsDisposed) return;
+                    lock (_visualPolygons)
+                    {
+                        _visualPolygons.Add(p);
+                    }
+                    _canvas.Invalidate();
+                }));
+            }
+            catch (ObjectDisposedException) { }
         }
 
         private void OnLayoutUpdate(List<Polygon> polys, double utilization)
         {
-            if (this.IsDisposed) return;
-            this.BeginInvoke((Action)(() =>
+            if (this.IsDisposed || !this.IsHandleCreated) return;
+            try
             {
-                lock (_visualPolygons)
+                this.BeginInvoke((Action)(() =>
                 {
-                    _visualPolygons = new List<Polygon>(polys);
-                }
-                _currentUtilization = utilization;
-                _usedBounds = NestingManager.Instance.LastUsedBounds;
-                if (_usedBounds != null)
-                {
-                    _lblStatus.Text = $"Optimizing... Used: {_usedBounds.Width:F1}x{_usedBounds.Height:F1} mm ({utilization:F1}%)";
-                }
-                _canvas.Invalidate();
-            }));
+                    if (this.IsDisposed) return;
+                    lock (_visualPolygons)
+                    {
+                        _visualPolygons = new List<Polygon>(polys);
+                    }
+                    _currentUtilization = utilization;
+                    _usedBounds = NestingManager.Instance.LastUsedBounds;
+                    _canvas.Invalidate();
+                }));
+            }
+            catch (ObjectDisposedException) { }
         }
 
         private void OnProgress(int a, int b)
         {
-            if (this.IsDisposed) return;
-            this.BeginInvoke((Action)(() =>
+            if (this.IsDisposed || !this.IsHandleCreated) return;
+            try
             {
-                if (b > 0) _progressBar.Value = Math.Clamp((int)((a / (float)b) * 100), 0, 100);
-            }));
+                this.BeginInvoke((Action)(() =>
+                {
+                    if (this.IsDisposed) return;
+                    if (b > 0) _progressBar.Value = Math.Clamp((int)((a / (float)b) * 100), 0, 100);
+                }));
+            }
+            catch (ObjectDisposedException) { }
+        }
+
+        private void OnStatusUpdate(string status)
+        {
+            if (this.IsDisposed || !this.IsHandleCreated) return;
+            try
+            {
+                this.BeginInvoke((Action)(() =>
+                {
+                    if (this.IsDisposed) return;
+                    _lblStatus.Text = status;
+                }));
+            }
+            catch (ObjectDisposedException) { }
         }
 
         private void Canvas_Paint(object sender, PaintEventArgs e)

@@ -21,6 +21,7 @@ namespace grbl_burn_em.Data.Generators
         public static NestingManager Instance => _instance ??= new NestingManager();
 
         public event Action<int, int>? ProgressChanged;
+        public event Action<string>? StatusChanged;
         public event Action<string>? LogMessage;
         public event Action<Polygon>? OnPartPlaced;
         public event Action<List<Polygon>, double>? OnLayoutImproved;
@@ -43,6 +44,7 @@ namespace grbl_burn_em.Data.Generators
         public PolygonBounds? LastUsedBounds { get; private set; }
 
         private void Log(string msg) => LogMessage?.Invoke(msg);
+        private void ReportStatus(string msg) => StatusChanged?.Invoke(msg);
 
         public class NestingResult
         {
@@ -95,7 +97,7 @@ namespace grbl_burn_em.Data.Generators
             Utilization = 0;
             LastUsedBounds = null;
 
-            return await Task.Run(() => RunNestingCore(objects, token), token);
+            return await Task.Run(() => RunNestingCore(objects, token));
         }
 
         private List<NestingResult> RunNestingCore(List<LaserObject> objects, CancellationToken token)
@@ -112,6 +114,8 @@ namespace grbl_burn_em.Data.Generators
             double totalBudgetSec = Math.Max(0.5, MaxTimeSeconds);
 
             // 1. Convert objects & build PartSpecs with deduplicated ShapeIds and convex decompositions
+            ProgressChanged?.Invoke(0, 100);
+            ReportStatus($"Preparing {objects.Count} objects...");
             var parts = BuildPartSpecs(objects, spacing, token);
             if (parts.Count == 0 || token.IsCancellationRequested) return results;
 
@@ -119,19 +123,44 @@ namespace grbl_burn_em.Data.Generators
 
             // 2. Stage 1 & 2: Deterministic Multi-Heuristic Parallel Baseline
             int totalParts = parts.Count;
-            ProgressChanged?.Invoke(0, 100);
+            ProgressChanged?.Invoke(10, 100);
 
             var initialSeeds = BuildDeterministicSeeds(parts);
             var evaluatedSeeds = new LayoutEvaluation[initialSeeds.Count];
 
-            // Always complete seed #0 in full (using parallel rotation evaluation) so we always have a complete baseline
+            // Always complete seed #0 in full with live part-by-part rendering
+            ReportStatus($"Initial pass: placing {totalParts} parts...");
+            int liveCount = 0;
             evaluatedSeeds[0] = EvaluateSequence(
                 initialSeeds[0].Order, initialSeeds[0].Mode, parts,
-                sheetW, sheetH, margin, spacing, nfpCache, sw, double.MaxValue, token, allowParallelRotations: true);
+                sheetW, sheetH, margin, spacing, nfpCache, sw, double.MaxValue, token,
+                allowParallelRotations: true,
+                onPartPlacedLive: (placedPart, _, _) =>
+                {
+                    int cur = Interlocked.Increment(ref liveCount);
+                    var poly = placedPart.Variant.LocalPolygon.Translate(placedPart.X, placedPart.Y);
+                    OnPartPlaced?.Invoke(poly);
+                    int pct = 10 + (int)(30.0 * cur / Math.Max(1, totalParts));
+                    ProgressChanged?.Invoke(Math.Min(40, pct), 100);
+                    ReportStatus($"Initial pass: placed {cur}/{totalParts} ({sw.Elapsed.TotalSeconds:F1}s)...");
+                });
+
+            LayoutEvaluation? best = evaluatedSeeds[0];
+            if (best == null) return results;
+
+            NfpEngine.CompactLayout(best.Placed, sheetW, sheetH, margin, spacing, nfpCache);
+            RecomputeMetrics(best, margin);
+            UpdateUtilizationAndBounds(best, parts, margin);
+            NotifyBestLayout(best, parts, emitPerPart: false);
+            ProgressChanged?.Invoke(40, 100);
 
             if (initialSeeds.Count > 1 && !token.IsCancellationRequested && sw.Elapsed.TotalSeconds < totalBudgetSec * 0.70)
             {
                 double seedDeadline = totalBudgetSec * 0.75;
+                int extraSeeds = initialSeeds.Count - 1;
+                int completedSeeds = 0;
+                var bestLock = new object();
+
                 try
                 {
                     Parallel.For(1, initialSeeds.Count, new ParallelOptions
@@ -141,26 +170,37 @@ namespace grbl_burn_em.Data.Generators
                     {
                         if (sw.Elapsed.TotalSeconds >= seedDeadline) return;
                         var (order, mode) = initialSeeds[idx];
-                        evaluatedSeeds[idx] = EvaluateSequence(order, mode, parts, sheetW, sheetH, margin, spacing, nfpCache, sw, seedDeadline, token);
+                        var ev = EvaluateSequence(order, mode, parts, sheetW, sheetH, margin, spacing, nfpCache, sw, seedDeadline, token);
+                        evaluatedSeeds[idx] = ev;
+
+                        int done = Interlocked.Increment(ref completedSeeds);
+                        lock (bestLock)
+                        {
+                            if (ev.PlacedCount >= best.PlacedCount &&
+                                (ev.IsBetterThan(best) || ev.UsedArea <= best.UsedArea * 1.03))
+                            {
+                                NfpEngine.CompactLayout(ev.Placed, sheetW, sheetH, margin, spacing, nfpCache);
+                                RecomputeMetrics(ev, margin);
+                            }
+
+                            if (ev.IsBetterThan(best))
+                            {
+                                best = ev;
+                                UpdateUtilizationAndBounds(best, parts, margin);
+                                NotifyBestLayout(best, parts, emitPerPart: false);
+                            }
+
+                            double uw = LastUsedBounds?.Width ?? 0;
+                            double uh = LastUsedBounds?.Height ?? 0;
+                            ProgressChanged?.Invoke(40 + (int)(20.0 * done / extraSeeds), 100);
+                            ReportStatus($"Heuristic {done}/{extraSeeds} ({sw.Elapsed.TotalSeconds:F1}s) | Best: {uw:F0}x{uh:F0} mm ({Utilization:F1}%)");
+                        }
                     });
                 }
                 catch (OperationCanceledException) { }
             }
 
-            LayoutEvaluation? best = null;
-            foreach (var eval in evaluatedSeeds)
-            {
-                if (eval == null) continue;
-                if (best == null || eval.IsBetterThan(best))
-                    best = eval;
-            }
-
-            if (best == null) return results;
-
-            NfpEngine.CompactLayout(best.Placed, sheetW, sheetH, margin, spacing, nfpCache);
-            RecomputeMetrics(best, margin);
-            NotifyBestLayout(best, parts, emitPerPart: true);
-            ProgressChanged?.Invoke(35, 100);
+            ProgressChanged?.Invoke(60, 100);
 
             // 3. Stage 3: Genetic Algorithm + Local Search over permutation & gravity mode
             if (totalParts > 2 && OptimizationIterations > 0 && !token.IsCancellationRequested)
@@ -300,6 +340,10 @@ namespace grbl_burn_em.Data.Generators
                     Perimeter = raw.Perim,
                     Variants = shapeVariantsCache[shapeId]
                 });
+
+                int pct = 1 + (int)(9.0 * (i + 1) / Math.Max(1, rawSpecs.Count));
+                ProgressChanged?.Invoke(pct, 100);
+                ReportStatus($"Preparing shape {i + 1}/{rawSpecs.Count}...");
             }
 
             return specs;
@@ -509,6 +553,7 @@ namespace grbl_burn_em.Data.Generators
                     UpdateUtilizationAndBounds(best, parts, margin);
                     NotifyBestLayout(best, parts, emitPerPart: false);
                 }
+                ReportStatus($"Seeding optimizer {population.Count}/{popSize} ({sw.Elapsed.TotalSeconds:F1}s) | Best: {Utilization:F1}%");
             }
 
             int maxGens = Math.Max(1, OptimizationIterations);
@@ -591,8 +636,13 @@ namespace grbl_burn_em.Data.Generators
                 if (improved) stagnantGens = 0;
                 else stagnantGens++;
 
-                int pct = 35 + (int)(60.0 * (gen + 1) / maxGens);
-                ProgressChanged?.Invoke(Math.Min(95, pct), 100);
+                double frac = Math.Clamp(Math.Max((gen + 1.0) / maxGens, sw.Elapsed.TotalSeconds / deadlineSec), 0.0, 1.0);
+                int pct = 60 + (int)(38.0 * frac);
+                ProgressChanged?.Invoke(Math.Min(98, pct), 100);
+
+                double uw = LastUsedBounds?.Width ?? 0;
+                double uh = LastUsedBounds?.Height ?? 0;
+                ReportStatus($"Optimizing gen {gen + 1}/{maxGens} ({sw.Elapsed.TotalSeconds:F1}s) | Best: {uw:F1}x{uh:F1} mm ({Utilization:F1}%)");
 
                 if (stagnantGens >= 8 && best.PlacedCount == parts.Count)
                     break;
@@ -697,7 +747,8 @@ namespace grbl_burn_em.Data.Generators
             Stopwatch sw,
             double deadlineSec,
             CancellationToken token,
-            bool allowParallelRotations = false)
+            bool allowParallelRotations = false,
+            Action<PlacedPart, int, int>? onPartPlacedLive = null)
         {
             var placed = new List<PlacedPart>(order.Length);
             var unplaced = new List<int>();
@@ -780,13 +831,15 @@ namespace grbl_burn_em.Data.Generators
 
                 if (bestVariant != null)
                 {
-                    placed.Add(new PlacedPart
+                    var pp = new PlacedPart
                     {
                         Variant = bestVariant,
                         X = bestX,
                         Y = bestY,
                         PartIndex = pIdx
-                    });
+                    };
+                    placed.Add(pp);
+                    onPartPlacedLive?.Invoke(pp, placed.Count, order.Length);
 
                     double right = bestX + bestVariant.MaxX;
                     double top = bestY + bestVariant.MaxY;

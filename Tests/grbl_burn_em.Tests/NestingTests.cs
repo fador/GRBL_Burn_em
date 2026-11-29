@@ -424,5 +424,78 @@ namespace grbl_burn_em.Tests
             AssertNoOverlaps(results, minClearance: 0.4);
             Assert.True(sw.Elapsed.TotalSeconds < 10.0, $"trex-3mm.svg nesting took too long: {sw.Elapsed.TotalSeconds:F2}s");
         }
+
+        [Fact]
+        public async Task TestProgressAndLiveRenderCallbacks_FireIncrementally()
+        {
+            var objects = new List<LaserObject>
+            {
+                new LaserRectangle { Name = "R1", Size = new SizeF(40, 20) },
+                new LaserRectangle { Name = "R2", Size = new SizeF(30, 25) },
+                MakeRightTriangle(35, 35, "T1"),
+                MakeRightTriangle(35, 35, "T2"),
+                MakeLShape(45, 45, 15, 15, "L1"),
+                new LaserCircle { Name = "C1", Size = new SizeF(25, 25) },
+                new LaserRectangle { Name = "R3", Size = new SizeF(20, 15) },
+                new LaserRectangle { Name = "R4", Size = new SizeF(25, 10) }
+            };
+
+            var manager = CreateManager(200, 200, theta: 90);
+            int partPlacedCalls = 0;
+            int layoutImprovedCalls = 0;
+            double lastUtil = 0;
+            var progressValues = new List<int>();
+            var statuses = new List<string>();
+            object gate = new object();
+
+            manager.OnPartPlaced += _ => { Interlocked.Increment(ref partPlacedCalls); };
+            manager.OnLayoutImproved += (_, u) => { lock (gate) { layoutImprovedCalls++; lastUtil = u; } };
+            manager.ProgressChanged += (a, _) => { lock (gate) { progressValues.Add(a); } };
+            manager.StatusChanged += s => { lock (gate) { statuses.Add(s); } };
+
+            var results = await manager.RunNesting(objects, CancellationToken.None);
+
+            Assert.Equal(objects.Count, results.Count);
+            Assert.All(results, r => Assert.True(r.IsPlaced));
+            Assert.Equal(objects.Count, partPlacedCalls);
+            Assert.True(layoutImprovedCalls >= 1);
+            Assert.True(lastUtil > 0);
+            Assert.True(progressValues.Distinct().Count() >= 4, "Expected granular progress steps");
+            Assert.Equal(100, progressValues.Last());
+            Assert.NotEmpty(statuses);
+            Assert.Contains(statuses, s => s.Contains("Initial pass"));
+        }
+
+        [Fact]
+        public async Task TestEarlyCancellation_ReturnsBestSoFarLayout()
+        {
+            var objects = new List<LaserObject>();
+            for (int i = 0; i < 8; i++)
+            {
+                objects.Add(new LaserRectangle
+                {
+                    Name = $"EarlyRect{i}",
+                    Size = new SizeF(20 + (i % 3) * 5, 15 + (i % 2) * 5)
+                });
+            }
+
+            var manager = new NestingManager
+            {
+                SheetSize = new SizeF(200, 200),
+                Theta = 45,
+                OptimizationIterations = 50,
+                MaxTimeSeconds = 10.0
+            };
+
+            using var cts = new CancellationTokenSource();
+            manager.OnLayoutImproved += (_, _) => cts.Cancel(); // Cancel immediately after Seed #0 completes
+
+            var results = await manager.RunNesting(objects, cts.Token);
+
+            Assert.True(cts.IsCancellationRequested);
+            Assert.Equal(objects.Count, results.Count);
+            Assert.All(results, r => Assert.True(r.IsPlaced));
+            AssertNoOverlaps(results);
+        }
     }
 }
