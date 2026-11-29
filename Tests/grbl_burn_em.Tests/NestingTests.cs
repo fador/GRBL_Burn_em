@@ -356,5 +356,73 @@ namespace grbl_burn_em.Tests
             Assert.Equal(origTriPts, tri.Points);
             Assert.Equal(origGrpRPos, groupRect.Position);
         }
+
+        [Fact]
+        public async Task TestHighVertexSerratedParts_35PartsFastAndZeroOverlap()
+        {
+            // Stress test: 35 distinct curved + serrated concave parts (~400 vertices each)
+            var objects = new List<LaserObject>();
+            for (int p = 0; p < 35; p++)
+            {
+                var lp = new LaserPath { Name = $"Serrated_{p}" };
+                int segs = 360;
+                double rx = 18.0 + (p % 7) * 3.0;
+                double ry = 12.0 + (p % 5) * 2.5;
+                for (int i = 0; i < segs; i++)
+                {
+                    double a = i * 2.0 * Math.PI / segs;
+                    double rMod = (i % 18 < 6) ? 0.65 : 1.0; // Deep periodic notches
+                    lp.Points.Add(new PointF((float)(rx * rMod * Math.Cos(a)), (float)(ry * rMod * Math.Sin(a))));
+                }
+                lp.Points.Add(lp.Points[0]);
+                lp.UpdateBounds();
+                objects.Add(lp);
+            }
+
+            var sw = Stopwatch.StartNew();
+            var manager = new NestingManager
+            {
+                SheetSize = new SizeF(800, 600),
+                Theta = 45,
+                OptimizationIterations = 15,
+                MaxTimeSeconds = 6.0
+            };
+            var results = await manager.RunNesting(objects, CancellationToken.None);
+            sw.Stop();
+
+            Assert.Equal(35, results.Count);
+            Assert.All(results, r => Assert.True(r.IsPlaced));
+            AssertNoOverlaps(results);
+            Assert.True(sw.Elapsed.TotalSeconds < 8.0, $"High-vertex 35-part nesting took too long: {sw.Elapsed.TotalSeconds:F2}s");
+        }
+
+        [Fact]
+        public async Task TestTrex3mmSvg_DoesNotHangAndPacksCleanlyWithoutOverlap()
+        {
+            string svgPath = @"G:\backup\comgo_z1_pro\laser_cut_files\trex-3mm.svg";
+            if (!System.IO.File.Exists(svgPath)) return;
+
+            var objects = SvgImporter.Import(svgPath);
+            Assert.Equal(35, objects.Count);
+
+            var sw = Stopwatch.StartNew();
+            var manager = new NestingManager
+            {
+                SheetSize = new SizeF(800, 600),
+                Theta = 45,
+                PartSpacing = 0.5,
+                SheetMargin = 2.0,
+                OptimizationIterations = 20,
+                MaxTimeSeconds = 6.0
+            };
+
+            var results = await manager.RunNesting(objects, CancellationToken.None);
+            sw.Stop();
+
+            Assert.Equal(objects.Count, results.Count);
+            Assert.All(results, r => Assert.True(r.IsPlaced));
+            AssertNoOverlaps(results, minClearance: 0.4);
+            Assert.True(sw.Elapsed.TotalSeconds < 10.0, $"trex-3mm.svg nesting took too long: {sw.Elapsed.TotalSeconds:F2}s");
+        }
     }
 }

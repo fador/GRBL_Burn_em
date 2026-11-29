@@ -105,14 +105,15 @@ namespace grbl_burn_em.Data.Generators
 
             var sw = Stopwatch.StartNew();
 
-            // 1. Convert objects & build PartSpecs with deduplicated ShapeIds and convex decompositions
-            var parts = BuildPartSpecs(objects);
-            if (parts.Count == 0) return results;
-
             double sheetW = SheetSize.Width;
             double sheetH = SheetSize.Height;
             double margin = Math.Max(0.0, SheetMargin);
             double spacing = Math.Max(0.0, PartSpacing);
+            double totalBudgetSec = Math.Max(0.5, MaxTimeSeconds);
+
+            // 1. Convert objects & build PartSpecs with deduplicated ShapeIds and convex decompositions
+            var parts = BuildPartSpecs(objects, spacing, token);
+            if (parts.Count == 0 || token.IsCancellationRequested) return results;
 
             var nfpCache = new NfpCache();
 
@@ -123,14 +124,28 @@ namespace grbl_burn_em.Data.Generators
             var initialSeeds = BuildDeterministicSeeds(parts);
             var evaluatedSeeds = new LayoutEvaluation[initialSeeds.Count];
 
-            Parallel.For(0, initialSeeds.Count, new ParallelOptions
+            // Always complete seed #0 in full (using parallel rotation evaluation) so we always have a complete baseline
+            evaluatedSeeds[0] = EvaluateSequence(
+                initialSeeds[0].Order, initialSeeds[0].Mode, parts,
+                sheetW, sheetH, margin, spacing, nfpCache, sw, double.MaxValue, token, allowParallelRotations: true);
+
+            if (initialSeeds.Count > 1 && !token.IsCancellationRequested && sw.Elapsed.TotalSeconds < totalBudgetSec * 0.70)
             {
-                CancellationToken = token
-            }, idx =>
-            {
-                var (order, mode) = initialSeeds[idx];
-                evaluatedSeeds[idx] = EvaluateSequence(order, mode, parts, sheetW, sheetH, margin, spacing, nfpCache, token);
-            });
+                double seedDeadline = totalBudgetSec * 0.75;
+                try
+                {
+                    Parallel.For(1, initialSeeds.Count, new ParallelOptions
+                    {
+                        CancellationToken = token
+                    }, idx =>
+                    {
+                        if (sw.Elapsed.TotalSeconds >= seedDeadline) return;
+                        var (order, mode) = initialSeeds[idx];
+                        evaluatedSeeds[idx] = EvaluateSequence(order, mode, parts, sheetW, sheetH, margin, spacing, nfpCache, sw, seedDeadline, token);
+                    });
+                }
+                catch (OperationCanceledException) { }
+            }
 
             LayoutEvaluation? best = null;
             foreach (var eval in evaluatedSeeds)
@@ -232,16 +247,19 @@ namespace grbl_burn_em.Data.Generators
             return results;
         }
 
-        private List<PartSpec> BuildPartSpecs(List<LaserObject> objects)
+        private List<PartSpec> BuildPartSpecs(List<LaserObject> objects, double spacing, CancellationToken token)
         {
             var rawSpecs = new List<(LaserObject Obj, Polygon Poly, PointD Pivot, Polygon Centered, double Area, double Perim)>();
             var shapeHashes = new Dictionary<string, int>();
             var shapeVariantsCache = new Dictionary<int, List<PartVariant>>();
 
             var rotations = BuildCandidateRotations();
+            int maxVerts = objects.Count >= 15 ? 20 : 32;
+            int maxPieces = objects.Count >= 15 ? 5 : 10;
 
             foreach (var obj in objects)
             {
+                if (token.IsCancellationRequested) break;
                 var poly = ConvertToPolygon(obj);
                 if (poly == null || (poly.Points.Count < 3 && poly.Children.Count == 0))
                 {
@@ -261,13 +279,14 @@ namespace grbl_burn_em.Data.Generators
             var specs = new List<PartSpec>(rawSpecs.Count);
             for (int i = 0; i < rawSpecs.Count; i++)
             {
+                if (token.IsCancellationRequested) break;
                 var raw = rawSpecs[i];
                 string shapeKey = ComputeShapeSignature(raw.Centered);
                 if (!shapeHashes.TryGetValue(shapeKey, out int shapeId))
                 {
                     shapeId = shapeHashes.Count + 1;
                     shapeHashes[shapeKey] = shapeId;
-                    shapeVariantsCache[shapeId] = BuildVariantsForShape(shapeId, raw.Centered, raw.Area, rotations);
+                    shapeVariantsCache[shapeId] = BuildVariantsForShape(shapeId, raw.Centered, raw.Area, rotations, spacing, maxVerts, maxPieces);
                 }
 
                 specs.Add(new PartSpec
@@ -302,8 +321,18 @@ namespace grbl_burn_em.Data.Generators
             int shapeId,
             Polygon centeredPoly,
             double materialArea,
-            List<double> rotations)
+            List<double> rotations,
+            double spacing,
+            int maxVertices,
+            int maxPieces)
         {
+            // Decompose ONCE at 0 deg per unique shape, then rotate and pre-dilate pieces once per variant
+            var basePieces = DecomposePolygonTree(centeredPoly, maxVertices, maxPieces, out double safetyInflation);
+            double solidInfl = safetyInflation + spacing;
+            double negInfl = safetyInflation;
+            List<PointD>? solidDisk = solidInfl > 1e-6 ? PolygonDecomposer.CreateSpacingDisk(solidInfl, 8) : null;
+            List<PointD>? negDisk = negInfl > 1e-6 ? PolygonDecomposer.CreateSpacingDisk(negInfl, 8) : null;
+
             var variants = new List<PartVariant>(rotations.Count);
             var seenSignatures = new HashSet<string>();
 
@@ -312,24 +341,27 @@ namespace grbl_burn_em.Data.Generators
                 double angle = rotations[rIdx];
                 var rotated = Math.Abs(angle) < 1e-9 ? centeredPoly : centeredPoly.Rotate(angle, new PointD(0, 0));
 
-                // Deduplicate rotationally equivalent orientations (e.g. square at 90/180/270, circle at any angle)
                 string rotSig = ComputeNormalizedRotationSignature(rotated);
                 if (!seenSignatures.Add(rotSig))
                     continue;
 
-                var solidPolys = DecomposePolygonTree(rotated);
-                var solidPieces = new List<ConvexPiece>(solidPolys.Count);
-                var negatedPieces = new List<ConvexPiece>(solidPolys.Count);
+                var solidPieces = new List<ConvexPiece>(basePieces.Count);
+                var negatedPieces = new List<ConvexPiece>(basePieces.Count);
 
-                foreach (var sp in solidPolys)
+                foreach (var bp in basePieces)
                 {
-                    var ccw = PolygonDecomposer.EnsureCCW(sp);
-                    if (ccw.Count < 3) continue;
-                    solidPieces.Add(new ConvexPiece(ccw));
-                    negatedPieces.Add(new ConvexPiece(PolygonDecomposer.NegatePolygon(ccw)));
+                    var rotPiece = PolygonDecomposer.EnsureCCW(PolygonDecomposer.RotatePolygon(bp, angle));
+                    if (rotPiece.Count < 3) continue;
+
+                    var negPiece = PolygonDecomposer.NegatePolygon(rotPiece);
+                    var finalSolid = solidDisk != null ? PolygonDecomposer.ComputeConvexMinkowskiSum(rotPiece, solidDisk) : rotPiece;
+                    var finalNeg = negDisk != null ? PolygonDecomposer.ComputeConvexMinkowskiSum(negPiece, negDisk) : negPiece;
+
+                    if (finalSolid.Count >= 3) solidPieces.Add(new ConvexPiece(finalSolid));
+                    if (finalNeg.Count >= 3) negatedPieces.Add(new ConvexPiece(finalNeg));
                 }
 
-                if (solidPieces.Count == 0) continue;
+                if (solidPieces.Count == 0 || negatedPieces.Count == 0) continue;
 
                 variants.Add(new PartVariant
                 {
@@ -343,34 +375,48 @@ namespace grbl_burn_em.Data.Generators
                     MinY = rotated.Bounds.MinY,
                     MaxX = rotated.Bounds.MaxX,
                     MaxY = rotated.Bounds.MaxY,
-                    Area = materialArea
+                    Area = materialArea,
+                    SafetyInflation = safetyInflation
                 });
             }
 
             return variants;
         }
 
-        private static List<List<PointD>> DecomposePolygonTree(Polygon poly)
+        private static List<List<PointD>> DecomposePolygonTree(
+            Polygon poly,
+            int maxVertices,
+            int maxPieces,
+            out double safetyInflation)
         {
             var allPieces = new List<List<PointD>>();
+            safetyInflation = 0.0;
 
             if (poly.Points.Count >= 3)
             {
-                List<List<PointD>>? holeLists = null;
                 if (poly.Holes.Count > 0)
                 {
-                    holeLists = new List<List<PointD>>(poly.Holes.Count);
+                    var holeLists = new List<List<PointD>>(poly.Holes.Count);
                     foreach (var h in poly.Holes)
                     {
                         if (h.Points.Count >= 3) holeLists.Add(h.Points);
                     }
+                    allPieces.AddRange(PolygonDecomposer.DecomposeToConvex(poly.Points, holeLists));
                 }
-                allPieces.AddRange(PolygonDecomposer.DecomposeToConvex(poly.Points, holeLists));
+                else
+                {
+                    var simplified = PolygonDecomposer.SimplifyConservativeForNesting(poly.Points, maxVertices, out double inf);
+                    if (inf > safetyInflation) safetyInflation = inf;
+                    var rawPieces = PolygonDecomposer.DecomposeToConvex(simplified, null);
+                    allPieces.AddRange(PolygonDecomposer.ReduceConvexPiecesConservative(rawPieces, maxPieces));
+                }
             }
 
             foreach (var child in poly.Children)
             {
-                allPieces.AddRange(DecomposePolygonTree(child));
+                var childPieces = DecomposePolygonTree(child, maxVertices, maxPieces, out double childInf);
+                if (childInf > safetyInflation) safetyInflation = childInf;
+                allPieces.AddRange(childPieces);
             }
 
             return allPieces;
@@ -446,12 +492,14 @@ namespace grbl_burn_em.Data.Generators
             var rng = new Random(42);
             var modes = new[] { GravityMode.BoundingBoxArea, GravityMode.StripLeft, GravityMode.StripBottom, GravityMode.CornerHug };
 
-            while (population.Count < popSize && !token.IsCancellationRequested && sw.Elapsed.TotalSeconds < MaxTimeSeconds)
+            double deadlineSec = Math.Max(0.2, MaxTimeSeconds);
+            while (population.Count < popSize && !token.IsCancellationRequested && sw.Elapsed.TotalSeconds < deadlineSec)
             {
                 var parent = population[rng.Next(population.Count)];
                 var childOrder = MutateOrder(parent.Order, rng);
                 var childMode = rng.NextDouble() < 0.25 ? modes[rng.Next(modes.Length)] : parent.Mode;
-                var eval = EvaluateSequence(childOrder, childMode, parts, sheetW, sheetH, margin, spacing, nfpCache, token);
+                var eval = EvaluateSequence(childOrder, childMode, parts, sheetW, sheetH, margin, spacing, nfpCache, sw, deadlineSec, token);
+                if (eval.PlacedCount == 0 && parts.Count > 0 && sw.Elapsed.TotalSeconds >= deadlineSec) break;
                 population.Add(eval);
                 if (eval.IsBetterThan(best))
                 {
@@ -463,7 +511,6 @@ namespace grbl_burn_em.Data.Generators
                 }
             }
 
-            double deadlineSec = Math.Max(0.2, MaxTimeSeconds);
             int maxGens = Math.Max(1, OptimizationIterations);
             int stagnantGens = 0;
 
@@ -500,7 +547,11 @@ namespace grbl_burn_em.Data.Generators
                     {
                         if (sw.Elapsed.TotalSeconds >= deadlineSec) return;
                         var (ord, m) = offsprings[i];
-                        evaluatedOffspring[i] = EvaluateSequence(ord, m, parts, sheetW, sheetH, margin, spacing, nfpCache, token);
+                        var ev = EvaluateSequence(ord, m, parts, sheetW, sheetH, margin, spacing, nfpCache, sw, deadlineSec, token);
+                        if (sw.Elapsed.TotalSeconds < deadlineSec || ev.PlacedCount == parts.Count)
+                        {
+                            evaluatedOffspring[i] = ev;
+                        }
                     });
                 }
                 catch (OperationCanceledException)
@@ -643,7 +694,10 @@ namespace grbl_burn_em.Data.Generators
             double margin,
             double spacing,
             NfpCache cache,
-            CancellationToken token)
+            Stopwatch sw,
+            double deadlineSec,
+            CancellationToken token,
+            bool allowParallelRotations = false)
         {
             var placed = new List<PlacedPart>(order.Length);
             var unplaced = new List<int>();
@@ -652,7 +706,11 @@ namespace grbl_burn_em.Data.Generators
 
             foreach (int pIdx in order)
             {
-                if (token.IsCancellationRequested) break;
+                if (token.IsCancellationRequested || sw.Elapsed.TotalSeconds >= deadlineSec)
+                {
+                    unplaced.Add(pIdx);
+                    continue;
+                }
                 var spec = parts[pIdx];
 
                 PartVariant? bestVariant = null;
@@ -660,23 +718,62 @@ namespace grbl_burn_em.Data.Generators
                 double bestScore = double.MaxValue;
                 double bestAngleTie = double.MaxValue;
 
-                foreach (var variant in spec.Variants)
+                if (allowParallelRotations && placed.Count >= 4 && spec.Variants.Count >= 4)
                 {
-                    if (NfpEngine.TryFindBestPlacement(
-                        variant, placed, sheetW, sheetH, margin, spacing,
-                        mode, curMaxX, curMaxY, cache,
-                        out double px, out double py, out double score))
+                    int vCount = spec.Variants.Count;
+                    var candResults = new (bool Ok, double X, double Y, double Score, double AngleTie, PartVariant Variant)[vCount];
+                    Parallel.For(0, vCount, vIdx =>
                     {
-                        double angleTie = Math.Abs(variant.AngleDeg % 90.0) < 1e-6 ? 0.0 : 1.0;
-                        if (bestVariant == null ||
-                            score < bestScore - 1e-6 ||
-                            (Math.Abs(score - bestScore) <= 1e-6 && angleTie < bestAngleTie))
+                        if (token.IsCancellationRequested || sw.Elapsed.TotalSeconds >= deadlineSec) return;
+                        var variant = spec.Variants[vIdx];
+                        if (NfpEngine.TryFindBestPlacement(
+                            variant, placed, sheetW, sheetH, margin, spacing,
+                            mode, curMaxX, curMaxY, cache,
+                            out double px, out double py, out double score, token))
                         {
-                            bestVariant = variant;
-                            bestX = px;
-                            bestY = py;
-                            bestScore = score;
-                            bestAngleTie = angleTie;
+                            double angleTie = Math.Abs(variant.AngleDeg % 90.0) < 1e-6 ? 0.0 : 1.0;
+                            candResults[vIdx] = (true, px, py, score, angleTie, variant);
+                        }
+                    });
+
+                    for (int vIdx = 0; vIdx < vCount; vIdx++)
+                    {
+                        var cr = candResults[vIdx];
+                        if (!cr.Ok) continue;
+                        if (bestVariant == null ||
+                            cr.Score < bestScore - 1e-6 ||
+                            (Math.Abs(cr.Score - bestScore) <= 1e-6 && cr.AngleTie < bestAngleTie))
+                        {
+                            bestVariant = cr.Variant;
+                            bestX = cr.X;
+                            bestY = cr.Y;
+                            bestScore = cr.Score;
+                            bestAngleTie = cr.AngleTie;
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var variant in spec.Variants)
+                    {
+                        if (token.IsCancellationRequested || sw.Elapsed.TotalSeconds >= deadlineSec) break;
+                        double cutoff = bestVariant != null ? bestScore : double.MaxValue;
+                        if (NfpEngine.TryFindBestPlacement(
+                            variant, placed, sheetW, sheetH, margin, spacing,
+                            mode, curMaxX, curMaxY, cache,
+                            out double px, out double py, out double score, token, cutoff))
+                        {
+                            double angleTie = Math.Abs(variant.AngleDeg % 90.0) < 1e-6 ? 0.0 : 1.0;
+                            if (bestVariant == null ||
+                                score < bestScore - 1e-6 ||
+                                (Math.Abs(score - bestScore) <= 1e-6 && angleTie < bestAngleTie))
+                            {
+                                bestVariant = variant;
+                                bestX = px;
+                                bestY = py;
+                                bestScore = score;
+                                bestAngleTie = angleTie;
+                            }
                         }
                     }
                 }

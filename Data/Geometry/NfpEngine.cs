@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace grbl_burn_em.Data.Geometry
 {
@@ -227,6 +228,7 @@ namespace grbl_burn_em.Data.Geometry
         public double Width => MaxX - MinX;
         public double Height => MaxY - MinY;
         public double Area { get; init; }
+        public double SafetyInflation { get; init; }
     }
 
     public struct PlacedPart
@@ -247,29 +249,25 @@ namespace grbl_burn_em.Data.Geometry
 
         public NfpData GetOrCompute(PartVariant stationaryA, PartVariant movingB, double spacing)
         {
-            long spacingKey = spacing > 1e-6 ? (long)Math.Round(spacing * 10000.0) : 0L;
+            double effectiveSpacing = spacing + stationaryA.SafetyInflation + movingB.SafetyInflation;
+            long spacingKey = effectiveSpacing > 1e-6 ? (long)Math.Round(effectiveSpacing * 10000.0) : 0L;
             var key = (stationaryA.ShapeId, stationaryA.RotationIndex, movingB.ShapeId, movingB.RotationIndex, spacingKey);
 
             if (_cache.TryGetValue(key, out var existing))
                 return existing;
 
+            // Spacing & safety inflation are pre-dilated once per PartVariant via Minkowski associativity:
+            // (A (+) D(rA + s)) (+) ((-B) (+) D(rB)) = A (+) (-B) (+) D(rA + rB + s)
             var pieces = new List<ConvexPiece>(stationaryA.SolidPieces.Count * movingB.NegatedPieces.Count);
-            List<PointD>? spacingDisk = spacing > 1e-6 ? PolygonDecomposer.CreateSpacingDisk(spacing, 12) : null;
-
             foreach (var pA in stationaryA.SolidPieces)
             {
                 foreach (var pNegB in movingB.NegatedPieces)
                 {
                     var sum = PolygonDecomposer.ComputeConvexMinkowskiSum(pA.Vertices, pNegB.Vertices);
-                    if (sum.Count < 3) continue;
-
-                    if (spacingDisk != null)
+                    if (sum.Count >= 3)
                     {
-                        sum = PolygonDecomposer.ComputeConvexMinkowskiSum(sum, spacingDisk);
-                        if (sum.Count < 3) continue;
+                        pieces.Add(new ConvexPiece(sum));
                     }
-
-                    pieces.Add(new ConvexPiece(sum));
                 }
             }
 
@@ -307,11 +305,14 @@ namespace grbl_burn_em.Data.Geometry
             NfpCache cache,
             out double bestX,
             out double bestY,
-            out double bestScore)
+            out double bestScore,
+            CancellationToken token = default,
+            double scoreCutoff = double.MaxValue)
         {
             bestX = 0;
             bestY = 0;
             bestScore = double.MaxValue;
+            if (token.IsCancellationRequested) return false;
 
             // Inner-Fit Polygon (IFP) for reference point (0,0) of moving
             double ifpMinX = margin - moving.MinX;
@@ -345,20 +346,32 @@ namespace grbl_burn_em.Data.Geometry
                 return true;
             }
 
-            // Collect all exact vertex/intersection candidates inside IFP
+            // Collect deduplicated exact vertex/intersection candidates inside IFP
             var candidates = new List<PointD>(64 + active.Count * 8);
+            var seenCandidates = new HashSet<(long, long)>(128 + active.Count * 8);
+
+            static void AddCandidate(double cx, double cy, List<PointD> list, HashSet<(long, long)> seen)
+            {
+                var key = ((long)Math.Round(cx * 1000.0), (long)Math.Round(cy * 1000.0));
+                if (seen.Add(key))
+                {
+                    list.Add(new PointD(cx, cy));
+                }
+            }
 
             // 1. IFP corners
-            candidates.Add(new PointD(ifpMinX, ifpMinY));
-            candidates.Add(new PointD(ifpMaxX, ifpMinY));
-            candidates.Add(new PointD(ifpMinX, ifpMaxY));
-            candidates.Add(new PointD(ifpMaxX, ifpMaxY));
+            AddCandidate(ifpMinX, ifpMinY, candidates, seenCandidates);
+            AddCandidate(ifpMaxX, ifpMinY, candidates, seenCandidates);
+            AddCandidate(ifpMinX, ifpMaxY, candidates, seenCandidates);
+            AddCandidate(ifpMaxX, ifpMaxY, candidates, seenCandidates);
 
             const double eps = 1e-5;
+            var ifpEdgePts = new List<PointD>(16);
 
             // 2. NFP vertices inside IFP + NFP edge intersections with IFP boundaries
             for (int i = 0; i < active.Count; i++)
             {
+                if (token.IsCancellationRequested) return false;
                 var ap = active[i];
                 var verts = ap.Piece.Vertices;
                 int vn = verts.Length;
@@ -369,27 +382,37 @@ namespace grbl_burn_em.Data.Geometry
                     if (vx >= ifpMinX - eps && vx <= ifpMaxX + eps &&
                         vy >= ifpMinY - eps && vy <= ifpMaxY + eps)
                     {
-                        candidates.Add(new PointD(
+                        AddCandidate(
                             Math.Clamp(vx, ifpMinX, ifpMaxX),
-                            Math.Clamp(vy, ifpMinY, ifpMaxY)));
+                            Math.Clamp(vy, ifpMinY, ifpMaxY),
+                            candidates, seenCandidates);
                     }
 
                     var nextV = verts[(k + 1) % vn];
                     double nx = nextV.X + ap.OffX;
                     double ny = nextV.Y + ap.OffY;
-                    AddSegmentIfpIntersections(vx, vy, nx, ny, ifpMinX, ifpMaxX, ifpMinY, ifpMaxY, candidates);
+                    ifpEdgePts.Clear();
+                    AddSegmentIfpIntersections(vx, vy, nx, ny, ifpMinX, ifpMaxX, ifpMinY, ifpMaxY, ifpEdgePts);
+                    for (int m = 0; m < ifpEdgePts.Count; m++)
+                    {
+                        AddCandidate(ifpEdgePts[m].X, ifpEdgePts[m].Y, candidates, seenCandidates);
+                    }
                 }
             }
 
-            // 3. Pairwise intersections of active NFP pieces (sorted by MinX for sweep efficiency)
+            // 3. Pairwise intersections of active NFP pieces (sorted by MinX for sweep efficiency, capped for speed)
             int count = active.Count;
-            for (int i = 0; i < count; i++)
+            int pairwiseCount = 0;
+            int maxPairwiseCandidates = placed.Count > 12 ? 600 : 1500;
+
+            for (int i = 0; i < count && pairwiseCount < maxPairwiseCandidates; i++)
             {
+                if (token.IsCancellationRequested) return false;
                 var a = active[i];
                 var va = a.Piece.Vertices;
                 int na = va.Length;
 
-                for (int j = i + 1; j < count; j++)
+                for (int j = i + 1; j < count && pairwiseCount < maxPairwiseCandidates; j++)
                 {
                     var b = active[j];
                     if (b.MinX > a.MaxX + eps) break;
@@ -398,7 +421,7 @@ namespace grbl_burn_em.Data.Geometry
                     var vb = b.Piece.Vertices;
                     int nb = vb.Length;
 
-                    for (int ea = 0; ea < na; ea++)
+                    for (int ea = 0; ea < na && pairwiseCount < maxPairwiseCandidates; ea++)
                     {
                         double ax1 = va[ea].X + a.OffX;
                         double ay1 = va[ea].Y + a.OffY;
@@ -423,9 +446,12 @@ namespace grbl_burn_em.Data.Geometry
                                 if (ix >= ifpMinX - eps && ix <= ifpMaxX + eps &&
                                     iy >= ifpMinY - eps && iy <= ifpMaxY + eps)
                                 {
-                                    candidates.Add(new PointD(
+                                    AddCandidate(
                                         Math.Clamp(ix, ifpMinX, ifpMaxX),
-                                        Math.Clamp(iy, ifpMinY, ifpMaxY)));
+                                        Math.Clamp(iy, ifpMinY, ifpMaxY),
+                                        candidates, seenCandidates);
+                                    pairwiseCount++;
+                                    if (pairwiseCount >= maxPairwiseCandidates) break;
                                 }
                             }
                         }
@@ -433,28 +459,40 @@ namespace grbl_burn_em.Data.Geometry
                 }
             }
 
-            // 4. Evaluate feasible candidates
-            bool found = false;
-            double tieScore = double.MaxValue;
-            double bestCandX = 0, bestCandY = 0;
+            if (token.IsCancellationRequested) return false;
 
+            // 4. Score-first sorting with early cutoff & break-on-first-feasible
+            var scored = new List<(double Primary, double Secondary, double X, double Y)>(candidates.Count);
             for (int i = 0; i < candidates.Count; i++)
             {
                 double cx = candidates[i].X;
                 double cy = candidates[i].Y;
-                if (IsInsideAnyActivePiece(cx, cy, active)) continue;
-
                 double primary = ScorePosition(cx, cy, moving, mode, curMaxX, curMaxY);
-                double secondary = cy * 1e4 + cx;
+                if (primary > scoreCutoff + 1e-6) continue;
+                scored.Add((primary, cy * 1e4 + cx, cx, cy));
+            }
 
-                if (!found || primary < bestScore - 1e-7 || (Math.Abs(primary - bestScore) <= 1e-7 && secondary < tieScore))
-                {
-                    found = true;
-                    bestScore = primary;
-                    tieScore = secondary;
-                    bestCandX = cx;
-                    bestCandY = cy;
-                }
+            if (scored.Count == 0) return false;
+
+            scored.Sort((a, b) =>
+            {
+                int cmp = a.Primary.CompareTo(b.Primary);
+                return cmp != 0 ? cmp : a.Secondary.CompareTo(b.Secondary);
+            });
+
+            bool found = false;
+            double bestCandX = 0, bestCandY = 0;
+
+            for (int i = 0; i < scored.Count; i++)
+            {
+                var item = scored[i];
+                if (IsInsideAnyActivePiece(item.X, item.Y, active)) continue;
+
+                found = true;
+                bestScore = item.Primary;
+                bestCandX = item.X;
+                bestCandY = item.Y;
+                break; // First feasible candidate in sorted score order is optimal
             }
 
             if (!found) return false;

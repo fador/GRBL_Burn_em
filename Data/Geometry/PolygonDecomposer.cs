@@ -652,5 +652,223 @@ namespace grbl_burn_em.Data.Geometry
             }
             return disk;
         }
+
+        public static List<PointD> RotatePolygon(IReadOnlyList<PointD> pts, double angleDeg)
+        {
+            if (Math.Abs(angleDeg) < 1e-9) return new List<PointD>(pts);
+            double rad = angleDeg * Math.PI / 180.0;
+            double cos = Math.Cos(rad);
+            double sin = Math.Sin(rad);
+            var res = new List<PointD>(pts.Count);
+            for (int i = 0; i < pts.Count; i++)
+            {
+                var p = pts[i];
+                res.Add(new PointD(p.X * cos - p.Y * sin, p.X * sin + p.Y * cos));
+            }
+            return res;
+        }
+
+        /// <summary>
+        /// Conservatively simplifies high-vertex-count polygons down to at most maxVertices
+        /// and returns the required outward radial safetyInflation so that
+        /// originalCCW is strictly contained within simplified ⊕ D(safetyInflation).
+        /// Polygons already <= maxVertices return safetyInflation == 0.
+        /// </summary>
+        public static List<PointD> SimplifyConservativeForNesting(
+            IReadOnlyList<PointD> originalCCW,
+            int maxVertices,
+            out double safetyInflation)
+        {
+            var cleanOrig = EnsureCCW(CleanPolygon(originalCCW, 1e-5, int.MaxValue));
+            if (cleanOrig.Count <= maxVertices)
+            {
+                safetyInflation = 0.0;
+                return cleanOrig;
+            }
+
+            List<PointD> bestSimp = cleanOrig;
+            double[] tolerances = { 0.15, 0.3, 0.6, 1.0, 1.5, 2.5, 4.0, 6.0, 10.0, 16.0 };
+            foreach (double tol in tolerances)
+            {
+                var candidate = RemoveCollinearVertices(SimplifyClosedPolygon(cleanOrig, tol), 1e-4);
+                if (candidate.Count >= 3 && candidate.Count < bestSimp.Count)
+                {
+                    bestSimp = EnsureCCW(candidate);
+                    if (bestSimp.Count <= maxVertices) break;
+                }
+            }
+
+            if (bestSimp.Count > maxVertices)
+            {
+                var hull = EnsureCCW(GeometryHelpers.GetConvexHull(cleanOrig));
+                if (hull.Count >= 3)
+                {
+                    foreach (double tol in tolerances)
+                    {
+                        if (hull.Count <= maxVertices) break;
+                        var sh = RemoveCollinearVertices(SimplifyClosedPolygon(hull, tol), 1e-4);
+                        if (sh.Count >= 3) hull = EnsureCCW(sh);
+                    }
+                    bestSimp = hull;
+                }
+            }
+
+            var simpPoly = new Polygon(bestSimp);
+            double maxOutside = 0.0;
+            int origN = cleanOrig.Count;
+            int simpN = bestSimp.Count;
+
+            void CheckSample(PointD sample)
+            {
+                if (GeometryHelpers.IsPointInOrOnPolygon(sample, simpPoly, 1e-6)) return;
+                double minEdgeDist = double.MaxValue;
+                for (int k = 0; k < simpN; k++)
+                {
+                    double d = GeometryHelpers.DistancePointToSegment(sample, bestSimp[k], bestSimp[(k + 1) % simpN]);
+                    if (d < minEdgeDist) minEdgeDist = d;
+                }
+                if (minEdgeDist < double.MaxValue && minEdgeDist > maxOutside)
+                {
+                    maxOutside = minEdgeDist;
+                }
+            }
+
+            for (int i = 0; i < origN; i++)
+            {
+                var a = cleanOrig[i];
+                var b = cleanOrig[(i + 1) % origN];
+                CheckSample(a);
+                if (a.DistanceTo(b) > 1.0)
+                {
+                    CheckSample(new PointD(0.5 * (a.X + b.X), 0.5 * (a.Y + b.Y)));
+                }
+            }
+
+            safetyInflation = maxOutside > 0 ? maxOutside + 0.05 : 0.02;
+            return bestSimp;
+        }
+
+        /// <summary>
+        /// Greedily merges nearby convex pieces into their combined convex hull (a strict superset)
+        /// until piece count <= maxPieces, choosing merges with minimum wasted hull area.
+        /// </summary>
+        public static List<List<PointD>> ReduceConvexPiecesConservative(List<List<PointD>> pieces, int maxPieces = 12)
+        {
+            if (pieces.Count <= maxPieces) return pieces;
+
+            var items = new List<(List<PointD> Pts, double MinX, double MinY, double MaxX, double MaxY, double Area)>(pieces.Count);
+            foreach (var p in pieces)
+            {
+                if (p.Count < 3) continue;
+                var ccw = EnsureCCW(p);
+                double minX = double.MaxValue, minY = double.MaxValue;
+                double maxX = double.MinValue, maxY = double.MinValue;
+                for (int i = 0; i < ccw.Count; i++)
+                {
+                    if (ccw[i].X < minX) minX = ccw[i].X;
+                    if (ccw[i].Y < minY) minY = ccw[i].Y;
+                    if (ccw[i].X > maxX) maxX = ccw[i].X;
+                    if (ccw[i].Y > maxY) maxY = ccw[i].Y;
+                }
+                items.Add((ccw, minX, minY, maxX, maxY, Math.Abs(SignedArea(ccw))));
+            }
+
+            while (items.Count > maxPieces)
+            {
+                int bestI = 0, bestJ = 1;
+                double bestCost = double.MaxValue;
+                List<PointD>? bestHull = null;
+                double bestArea = 0;
+
+                int n = items.Count;
+                for (int i = 0; i < n; i++)
+                {
+                    var a = items[i];
+                    // If many pieces exist, shortlist up to 8 closest neighbors by AABB gap to keep reduction < 5 ms
+                    IEnumerable<int> neighborIndices;
+                    if (n > 32)
+                    {
+                        var ranked = new List<(int Idx, double GapSq)>(n - i - 1);
+                        for (int j = i + 1; j < n; j++)
+                        {
+                            var b = items[j];
+                            double dx = Math.Max(0, Math.Max(a.MinX - b.MaxX, b.MinX - a.MaxX));
+                            double dy = Math.Max(0, Math.Max(a.MinY - b.MaxY, b.MinY - a.MaxY));
+                            ranked.Add((j, dx * dx + dy * dy));
+                        }
+                        ranked.Sort((x, y) => x.GapSq.CompareTo(y.GapSq));
+                        neighborIndices = ranked.Count > 8
+                            ? GetFirstN(ranked, 8)
+                            : GetFirstN(ranked, ranked.Count);
+                    }
+                    else
+                    {
+                        neighborIndices = GetRangeIndices(i + 1, n);
+                    }
+
+                    foreach (int j in neighborIndices)
+                    {
+                        var b = items[j];
+                        double combinedBoxArea =
+                            (Math.Max(a.MaxX, b.MaxX) - Math.Min(a.MinX, b.MinX)) *
+                            (Math.Max(a.MaxY, b.MaxY) - Math.Min(a.MinY, b.MinY));
+                        double lowerBoundCost = combinedBoxArea - (a.Area + b.Area);
+                        if (lowerBoundCost * 0.25 > bestCost && bestHull != null)
+                        {
+                            // Exact hull could still be tighter (e.g. diagonal triangles), only skip huge jumps
+                            if (Math.Max(0, Math.Max(a.MinX - b.MaxX, b.MinX - a.MaxX)) +
+                                Math.Max(0, Math.Max(a.MinY - b.MaxY, b.MinY - a.MaxY)) > 50.0)
+                                continue;
+                        }
+
+                        var unionPts = new List<PointD>(a.Pts.Count + b.Pts.Count);
+                        unionPts.AddRange(a.Pts);
+                        unionPts.AddRange(b.Pts);
+                        var hull = EnsureCCW(GeometryHelpers.GetConvexHull(unionPts));
+                        if (hull.Count < 3) continue;
+
+                        double area = Math.Abs(SignedArea(hull));
+                        double cost = area - (a.Area + b.Area);
+                        if (cost < bestCost)
+                        {
+                            bestCost = cost;
+                            bestI = i;
+                            bestJ = j;
+                            bestHull = hull;
+                            bestArea = area;
+                        }
+                    }
+                }
+
+                if (bestHull == null) break;
+
+                double hMinX = double.MaxValue, hMinY = double.MaxValue;
+                double hMaxX = double.MinValue, hMaxY = double.MinValue;
+                for (int k = 0; k < bestHull.Count; k++)
+                {
+                    if (bestHull[k].X < hMinX) hMinX = bestHull[k].X;
+                    if (bestHull[k].Y < hMinY) hMinY = bestHull[k].Y;
+                    if (bestHull[k].X > hMaxX) hMaxX = bestHull[k].X;
+                    if (bestHull[k].Y > hMaxY) hMaxY = bestHull[k].Y;
+                }
+
+                items[bestI] = (bestHull, hMinX, hMinY, hMaxX, hMaxY, bestArea);
+                items.RemoveAt(bestJ);
+            }
+
+            var result = new List<List<PointD>>(items.Count);
+            foreach (var it in items) result.Add(it.Pts);
+            return result;
+        }
+
+        private static IEnumerable<int> GetFirstN(List<(int Idx, double GapSq)> list, int count)
+        {
+            for (int k = 0; k < count; k++) yield return list[k].Idx;
+        }
+
+        private static IEnumerable<int> GetRangeIndices(int start, int endExclusive)
+        {
+            for (int k = start; k < endExclusive; k++) yield return k;
+        }
     }
 }
