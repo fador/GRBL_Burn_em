@@ -18,6 +18,8 @@ public partial class WorkspaceScanForm : Form
     private Label _lblStatus = null!;
     private ProgressBar _progressBar = null!;
     private NumericUpDown _nudOverlap = null!;
+    private NumericUpDown _nudSpeed = null!;
+    private NumericUpDown _nudSettleMs = null!;
     private Button _btnStart = null!;
     private Button _btnCancel = null!;
     private Button _btnClear = null!;
@@ -33,7 +35,7 @@ public partial class WorkspaceScanForm : Form
     private void InitializeComponent()
     {
         Text = "Workspace Scan";
-        Size = new Size(400, 250);
+        Size = new Size(460, 270);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
@@ -47,11 +49,21 @@ public partial class WorkspaceScanForm : Form
 
         layout.Controls.Add(new Label { Text = "Grid Scan: Moves machine, captures frames at each grid point,\nreconstructs full work area image.", AutoSize = true }, 0, 0);
 
-        var pnlOverlap = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true };
-        pnlOverlap.Controls.Add(new Label { Text = "Overlap (%):", AutoSize = true });
-        _nudOverlap = new NumericUpDown { Minimum = 0, Maximum = 90, Value = 20, Width = 60 };
-        pnlOverlap.Controls.Add(_nudOverlap);
-        layout.Controls.Add(pnlOverlap, 0, 1);
+        float defaultSpeed = Math.Clamp(AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed, 100f, 20000f);
+        var pnlParams = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, WrapContents = false };
+        pnlParams.Controls.Add(new Label { Text = "Overlap (%):", AutoSize = true, Margin = new Padding(0, 5, 2, 0) });
+        _nudOverlap = new NumericUpDown { Minimum = 0, Maximum = 90, Value = 20, Width = 50 };
+        pnlParams.Controls.Add(_nudOverlap);
+
+        pnlParams.Controls.Add(new Label { Text = "Speed:", AutoSize = true, Margin = new Padding(8, 5, 2, 0) });
+        _nudSpeed = new NumericUpDown { Minimum = 100, Maximum = 20000, Increment = 500, Value = (decimal)defaultSpeed, Width = 65 };
+        pnlParams.Controls.Add(_nudSpeed);
+
+        pnlParams.Controls.Add(new Label { Text = "Settle (ms):", AutoSize = true, Margin = new Padding(8, 5, 2, 0) });
+        _nudSettleMs = new NumericUpDown { Minimum = 0, Maximum = 2000, Increment = 50, Value = 150, Width = 55 };
+        pnlParams.Controls.Add(_nudSettleMs);
+
+        layout.Controls.Add(pnlParams, 0, 1);
 
         _progressBar = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee };
         _progressBar.Visible = false;
@@ -63,7 +75,12 @@ public partial class WorkspaceScanForm : Form
         _btnCancel = new Button { Text = "Cancel", Width = 80, Enabled = false };
         _btnCancel.Click += (s, e) => { _cancelRequested = true; _scanCts?.Cancel(); };
         _btnClear = new Button { Text = "Clear Scan", Width = 100 };
-        _btnClear.Click += (s, e) => { CameraManager.Instance.CapturedFrames.Clear(); };
+        _btnClear.Click += (s, e) =>
+        {
+            CameraManager.Instance.ClearCapturedFrames();
+            MainForm.Instance?.InvalidateWorkbench();
+            _lblStatus.Text = "Scan cleared.";
+        };
 
         pnlBtns.Controls.Add(_btnStart);
         pnlBtns.Controls.Add(_btnCancel);
@@ -76,11 +93,72 @@ public partial class WorkspaceScanForm : Form
         Controls.Add(layout);
     }
 
+    public static List<PointF> ComputeScanGridPoints(
+        float workW, float workH, float fovW, float fovH, float offX, float offY, float overlap)
+    {
+        var points = new List<PointF>();
+        if (workW <= 0 || workH <= 0 || fovW <= 0 || fovH <= 0) return points;
+
+        float clOverlap = Math.Clamp(overlap, 0f, 0.9f);
+        float stepX = Math.Max(1f, fovW * (1f - clOverlap));
+        float stepY = Math.Max(1f, fovH * (1f - clOverlap));
+
+        float minHeadX = Math.Clamp(fovW / 2f - offX, 0f, workW);
+        float maxHeadX = Math.Clamp(workW - fovW / 2f - offX, 0f, workW);
+        if (maxHeadX < minHeadX)
+        {
+            float midX = Math.Clamp(workW / 2f - offX, 0f, workW);
+            minHeadX = maxHeadX = midX;
+        }
+
+        float minHeadY = Math.Clamp(fovH / 2f - offY, 0f, workH);
+        float maxHeadY = Math.Clamp(workH - fovH / 2f - offY, 0f, workH);
+        if (maxHeadY < minHeadY)
+        {
+            float midY = Math.Clamp(workH / 2f - offY, 0f, workH);
+            minHeadY = maxHeadY = midY;
+        }
+
+        var xs = BuildAxisStops(minHeadX, maxHeadX, stepX);
+        var ys = BuildAxisStops(minHeadY, maxHeadY, stepY);
+
+        for (int r = 0; r < ys.Count; r++)
+        {
+            bool reverse = (r % 2 == 1);
+            for (int c = 0; c < xs.Count; c++)
+            {
+                float x = xs[reverse ? xs.Count - 1 - c : c];
+                float y = ys[r];
+                points.Add(new PointF(x, y));
+            }
+        }
+        return points;
+    }
+
+    private static List<float> BuildAxisStops(float minVal, float maxVal, float step)
+    {
+        var stops = new List<float>();
+        for (float v = minVal; v <= maxVal + 0.01f; v += step)
+        {
+            stops.Add(Math.Min(v, maxVal));
+        }
+        if (stops.Count == 0 || maxVal - stops[^1] > 0.5f)
+        {
+            stops.Add(maxVal);
+        }
+        return stops;
+    }
+
     private async Task StartScanAsync()
     {
         if (!SerialInterface.Instance.IsConnected)
         {
             MessageBox.Show(this, "Machine not connected. Click 'Connect Emulator' in Camera Settings.", "Error");
+            return;
+        }
+        if (!CameraManager.Instance.IsRunning)
+        {
+            MessageBox.Show(this, "Camera is not running. Start the camera in Camera Settings first.", "Error");
             return;
         }
 
@@ -94,39 +172,34 @@ public partial class WorkspaceScanForm : Form
 
         try
         {
-            var store = CalibrationStore.Load();
             var config = AppConfiguration.Instance;
-            float workW = config.WorkAreaWidth;
-            float workH = config.WorkAreaHeight;
+            float workW = config.ActiveProfile.WorkAreaWidth;
+            float workH = config.ActiveProfile.WorkAreaHeight;
 
             float fovW = config.CameraOverlayWidth;
             float fovH = config.CameraOverlayHeight;
             float shiftX = 0f;
             float shiftY = 0f;
 
-            var memStore = CameraManager.Instance.CalibrationStore;
-            if (memStore.HasIntrinsics && memStore.HasOffset && memStore.Offset!.OffsetZ > 0)
+            var store = CameraManager.Instance.CalibrationStore;
+            if (store.HasIntrinsics && store.HasOffset && store.Offset!.OffsetZ > 0)
             {
-                var intrinsics = memStore.Intrinsics!;
+                var intrinsics = store.Intrinsics!;
                 if (intrinsics.CameraMatrix != null && intrinsics.CameraMatrix.Length >= 9 && intrinsics.CameraMatrix[0] > 0 && intrinsics.CameraMatrix[4] > 0)
                 {
-                    // Use the LIVE frame resolution (fall back to the calibration
-                    // resolution). Intrinsics are scaled internally so the FOV math
-                    // stays correct even if the camera resolution changed since
-                    // calibration.
                     int fw = CameraManager.Instance.LastFrameWidth > 0
                         ? CameraManager.Instance.LastFrameWidth
                         : intrinsics.CalibratedImageWidth;
                     int fh = CameraManager.Instance.LastFrameHeight > 0
                         ? CameraManager.Instance.LastFrameHeight
                         : intrinsics.CalibratedImageHeight;
-                    float z = memStore.Offset.OffsetZ;
+                    float z = store.Offset.OffsetZ;
 
                     (fovW, fovH, shiftX, shiftY) =
                         CameraCalibrationEngine.ComputeScanGeometry(intrinsics, z, fw, fh);
                 }
             }
-            else if (!memStore.HasIntrinsics)
+            else if (!store.HasIntrinsics)
             {
                 _lblStatus.Text = "Lens not calibrated - frames will NOT be undistorted.";
             }
@@ -139,38 +212,26 @@ public partial class WorkspaceScanForm : Form
                 return;
             }
 
-            float overlap = (float)_nudOverlap.Value / 100f;
-            float stepX = fovW * (1f - overlap);
-            float stepY = fovH * (1f - overlap);
+            // Ensure head-mounted background mode is active so the scanned frames render on the workbench.
+            if (!config.CameraIsMounted)
+            {
+                config.CameraIsMounted = true;
+                config.Save();
+            }
 
+            float overlap = (float)_nudOverlap.Value / 100f;
             float offX = store.Offset?.OffsetX ?? config.CameraOverlayX;
             float offY = store.Offset?.OffsetY ?? config.CameraOverlayY;
 
-            var points = new List<PointF>();
-            for (float y = -offY; y <= workH - offY; y += stepY)
-            {
-                for (float x = -offX; x <= workW - offX; x += stepX)
-                {
-                    float cx = Math.Clamp(x, 0, workW);
-                    float cy = Math.Clamp(y, 0, workH);
+            var points = ComputeScanGridPoints(workW, workH, fovW, fovH, offX, offY, overlap);
 
-                    bool isDuplicate = false;
-                    foreach (var p in points)
-                    {
-                        if (Math.Abs(p.X - cx) < 0.1f && Math.Abs(p.Y - cy) < 0.1f)
-                        {
-                            isDuplicate = true;
-                            break;
-                        }
-                    }
-                    if (!isDuplicate)
-                        points.Add(new PointF(cx, cy));
-                }
-            }
-
-            CameraManager.Instance.CapturedFrames.Clear();
+            CameraManager.Instance.ClearCapturedFrames();
+            MainForm.Instance?.InvalidateWorkbench();
             int total = points.Count;
             _lblStatus.Text = $"Scanning 0/{total}...";
+
+            float travelSpeed = (float)_nudSpeed.Value;
+            int settleMs = (int)_nudSettleMs.Value;
 
             for (int i = 0; i < total; i++)
             {
@@ -178,7 +239,7 @@ public partial class WorkspaceScanForm : Form
 
                 var pt = points[i];
                 string cmd = string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                    $"$J=G90 X{pt.X:F2} Y{pt.Y:F2} F{config.FramingSpeed}");
+                    $"$J=G90 X{pt.X:F2} Y{pt.Y:F2} F{travelSpeed:F0}");
                 bool sent = SerialInterface.Instance.Write(cmd + "\n");
 
                 if (!sent)
@@ -192,22 +253,29 @@ public partial class WorkspaceScanForm : Form
                 catch (OperationCanceledException) { break; }
 
                 if (token.IsCancellationRequested) break;
-                await Task.Delay(500, token);
+                if (settleMs > 0) await Task.Delay(settleMs, token);
 
-                CameraManager.Instance.CaptureCurrentFrame(pt.X + offX + shiftX, pt.Y + offY + shiftY, fovW, fovH);
+                var actualPos = SerialInterface.Instance.MachinePosition;
+                await CameraManager.Instance.CaptureCurrentFrameAsync(
+                    actualPos.X + offX + shiftX,
+                    actualPos.Y + offY + shiftY,
+                    fovW, fovH, token);
+                MainForm.Instance?.InvalidateWorkbench();
 
+                int done = i + 1;
                 this.BeginInvoke(new Action(() =>
                 {
                     if (!IsDisposed)
-                        _lblStatus.Text = $"Scanning... {i + 1}/{total}";
+                        _lblStatus.Text = $"Scanning... {done}/{total}";
                 }));
             }
 
             if (!IsDisposed)
             {
+                int count = CameraManager.Instance.GetCapturedFramesSnapshot().Count;
                 string msg = _cancelRequested
-                    ? $"Cancelled. {CameraManager.Instance.CapturedFrames.Count} frames captured."
-                    : $"Done. {CameraManager.Instance.CapturedFrames.Count} frames captured.";
+                    ? $"Cancelled. {count} frames captured."
+                    : $"Done. {count} frames captured.";
                 _lblStatus.Text = msg;
             }
         }
@@ -234,17 +302,19 @@ public partial class WorkspaceScanForm : Form
 
     private static async Task WaitForPosition(float targetX, float targetY, CancellationToken token)
     {
-        int timeout = 10000;
+        int timeout = 15000;
         while (timeout > 0)
         {
             token.ThrowIfCancellationRequested();
             if (!SerialInterface.Instance.IsConnected) return;
+            SerialInterface.Instance.Write("?");
             var pos = SerialInterface.Instance.MachinePosition;
             float dist = (float)Math.Sqrt(
                 Math.Pow(pos.X - targetX, 2) + Math.Pow(pos.Y - targetY, 2));
-            if (dist < 1.0f) return;
-            await Task.Delay(100, token);
-            timeout -= 100;
+            if (dist < 1.0f && SerialInterface.Instance.MachineState.Equals("Idle", StringComparison.OrdinalIgnoreCase))
+                return;
+            await Task.Delay(50, token);
+            timeout -= 50;
         }
     }
 }

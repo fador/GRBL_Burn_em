@@ -44,7 +44,7 @@ public partial class EmulatorForm : Form
     private float _workH = 400f;
 
     private bool _drawCharuco;
-    private float _boardX, _boardY;
+    private float _boardX = 50f, _boardY = 50f;
     private int _lastBoardBx, _lastBoardBy, _lastBoardPx, _lastBoardPy;
     private bool _hasBoard;
 
@@ -130,7 +130,7 @@ public partial class EmulatorForm : Form
                 if (alpha > 5)
                 {
                     using var brush = new SolidBrush(Color.FromArgb(alpha, 30, 30, 30));
-                    _bedGraphics.FillRectangle(brush, sx, sy, 2, 2);
+                    _bedGraphics.FillRectangle(brush, sx - 2, sy - 2, 4, 4);
                 }
             }
         }
@@ -290,7 +290,7 @@ public partial class EmulatorForm : Form
 
         var cmbRes = new ComboBox { Left = 10, Top = y, Width = 200, DropDownStyle = ComboBoxStyle.DropDownList };
         cmbRes.Items.AddRange(new[] { "640×480", "800×600", "1024×768", "1280×720", "1280×960", "1920×1080", "2592×1944", "3840×2160" });
-        cmbRes.SelectedIndex = 3;
+        cmbRes.SelectedIndex = 4; // 1280x960 matching VirtualCamera defaults
         cmbRes.SelectedIndexChanged += (s, e) =>
         {
             string? sel = cmbRes.SelectedItem?.ToString();

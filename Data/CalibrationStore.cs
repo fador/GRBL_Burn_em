@@ -48,7 +48,7 @@ public class CalibrationStore
     public bool HasRegistration => Registration?.IsValid == true;
     public bool HasOffset => Offset != null;
 
-    private static readonly string DefaultPath = "calibration.json";
+    private static readonly string DefaultPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "calibration.json");
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -58,12 +58,12 @@ public class CalibrationStore
 
     public static CalibrationStore Load(string? path = null)
     {
-        path ??= DefaultPath;
+        string targetPath = path ?? (System.IO.File.Exists(DefaultPath) ? DefaultPath : "calibration.json");
         try
         {
-            if (System.IO.File.Exists(path))
+            if (System.IO.File.Exists(targetPath))
             {
-                var json = System.IO.File.ReadAllText(path);
+                var json = System.IO.File.ReadAllText(targetPath);
                 var store = JsonSerializer.Deserialize<CalibrationStore>(json, JsonOptions);
                 return store ?? new CalibrationStore();
             }

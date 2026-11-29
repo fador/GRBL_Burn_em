@@ -19,7 +19,6 @@ namespace grbl_burn_em.Data
         private AppConfiguration _config;
         private bool _cancel = false;
         
-        // public event Action<int, int> ProgressChanged;
         public event Action? Finished;
 
         public GridCaptureJob()
@@ -29,14 +28,6 @@ namespace grbl_burn_em.Data
 
         public async Task Start(float w, float h)
         {
-            // 1. Calculate Field of View from Calibration (or Estimate)
-            // We need "Pixels per mm" or "World Width of Camera View".
-            // Frame.Width (mm) = Frame.Width(px) * Scale.
-            // If we don't have Scale, we can't scan efficiently.
-            // Assumed Scale or User Input?
-            // "Head Mounted" usually implies we know the Scale or Height.
-            
-            // Fallback: Use Manual Overlay W/H as the "Field of View" size in mm.
             float fovW = _config.CameraOverlayWidth;
             float fovH = _config.CameraOverlayHeight;
             
@@ -46,67 +37,41 @@ namespace grbl_burn_em.Data
                 return;
             }
 
-            // Calculate Step Sizes
             float stepX = fovW * (1.0f - _overlap);
             float stepY = fovH * (1.0f - _overlap);
             
-            // Calculate Grid
-            // Scan from (0,0) to (w, h)
-            // Center of Camera is what moves.
-            // Limits are 0..WorkAreaW, 0..WorkAreaH.
-            
-            // If Camera is physically offset from laser, we must account for it?
-            // The Machine moves the LASER.
-            // We want the CAMERA to cover the area.
-            // Camera = Laser - Offset.
-            // To put Camera at (X,Y), Laser must be at (X + OffsetX, Y + OffsetY).
-            
-            float offX = _config.CameraOverlayX; // Or Calibration.OffsetX
+            float offX = _config.CameraOverlayX;
             float offY = _config.CameraOverlayY;
-            
-            // Grid Generation
-            // We want Camera Centers at:
-            // X: fovW/2, fovW/2 + stepX, ... until W - fovW/2
-            // Y: fovH/2, fovH/2 + stepY, ...
             
             var points = new List<System.Drawing.PointF>();
             for (float y = fovH / 2; y < h + fovH/2; y += stepY)
             {
-                if (y > h) y = h - fovH/2; // Clamp last row?
+                if (y > h) y = h - fovH/2;
 
                 for (float x = fovW / 2; x < w + fovW/2; x += stepX)
                 {
                     if (x > w) x = w - fovW/2;
-                    points.Add(new System.Drawing.PointF(x + offX, y + offY)); // Laser Target
+                    points.Add(new System.Drawing.PointF(x + offX, y + offY));
                 }
             }
             
-            // Execute
             CameraManager.Instance.ClearCapturedFrames();
             
+            float travelSpeed = _config.ActiveProfile.DefaultTravelSpeed > 0
+                ? _config.ActiveProfile.DefaultTravelSpeed
+                : 5000f;
+
             foreach (var pt in points)
             {
                 if (_cancel) break;
 
-                // Move
-                // Use SerialInterface to Jog? Or G0?
-                // G0 is better for exact positioning.
-                string cmd = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"$J=G90 X{pt.X:F2} Y{pt.Y:F2} F{_config.FramingSpeed}");
-                // Using G0 requires getting out of other states.
-                // $J is good.
-                
+                string cmd = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"$J=G90 X{pt.X:F2} Y{pt.Y:F2} F{travelSpeed:F0}");
                 SerialInterface.Instance.Write(cmd + "\n");
                 
-                // Wait for Idle
-                // How do we know when we are there?
-                // Monitor MachinePosition vs Target?
-                // Or Wait for 'Idle' state.
-                
                 await WaitForPosition(pt.X, pt.Y);
-                await Task.Delay(500); // Settle time
+                await Task.Delay(150); // Brief settle for photo
                 
-                // Capture
-                CameraManager.Instance.CaptureCurrentFrame(pt.X - offX, pt.Y - offY, fovW, fovH);
+                await CameraManager.Instance.CaptureCurrentFrameAsync(pt.X - offX, pt.Y - offY, fovW, fovH);
             }
             
             Finished?.Invoke();
@@ -114,16 +79,17 @@ namespace grbl_burn_em.Data
         
         private async Task WaitForPosition(float targetX, float targetY)
         {
-            // Simple timeout based wait loop
-            int timeout = 10000; // 10 sec
+            int timeout = 15000;
             while (timeout > 0)
             {
+                if (!SerialInterface.Instance.IsConnected) return;
+                SerialInterface.Instance.Write("?");
                 var pos = SerialInterface.Instance.MachinePosition;
                 float dist = (float)Math.Sqrt(Math.Pow(pos.X - targetX, 2) + Math.Pow(pos.Y - targetY, 2));
-                if (dist < 1.0f) return; // Arrived
+                if (dist < 1.0f && SerialInterface.Instance.MachineState.Equals("Idle", StringComparison.OrdinalIgnoreCase)) return;
                 
-                await Task.Delay(100);
-                timeout -= 100;
+                await Task.Delay(50);
+                timeout -= 50;
             }
         }
         

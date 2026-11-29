@@ -100,14 +100,15 @@ public partial class LensCalibrationForm : Form
         _nudStepSize = new NumericUpDown { Minimum = 5, Maximum = 200, Value = 60, Width = 60 };
         gridLayout.Controls.Add(_nudStepSize, 1, 2);
 
+        float defaultSpeed = Math.Clamp(AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed, 100f, 20000f);
         gridLayout.Controls.Add(new Label { Text = "Speed:" }, 0, 3);
-        _nudFeedRate = new NumericUpDown { Minimum = 100, Maximum = 10000, Value = 1000, Width = 70 };
+        _nudFeedRate = new NumericUpDown { Minimum = 100, Maximum = 20000, Increment = 500, Value = (decimal)defaultSpeed, Width = 70 };
         gridLayout.Controls.Add(_nudFeedRate, 1, 3);
 
         gridLayout.Controls.Add(new Label { Text = "Dir:" }, 0, 4);
         _cmbDirection = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 80 };
         _cmbDirection.Items.AddRange(new[] { "Row-major", "Snake" });
-        _cmbDirection.SelectedIndex = 0;
+        _cmbDirection.SelectedIndex = 1;
         gridLayout.Controls.Add(_cmbDirection, 1, 4);
         gridGroup.Controls.Add(gridLayout);
         sidePanel.Controls.Add(gridGroup, 0, 2);
@@ -201,9 +202,13 @@ public partial class LensCalibrationForm : Form
             if (store.BoardConfig == null) return;
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            var detection = engine.DetectBoard(mat);
+            using var detection = engine.DetectBoard(mat);
 
             if (_picPreview.IsDisposed) return;
+
+            bool isDetected = detection.Detected;
+            int cornerCount = detection.CharucoIds?.Size ?? 0;
+            int markerCount = detection.MarkerIds?.Size ?? 0;
 
             using var display = mat.Clone();
             engine.DrawDetectedBoard(display, detection);
@@ -217,12 +222,12 @@ public partial class LensCalibrationForm : Form
                     _picPreview.Image = displayBmp;
                     old?.Dispose();
 
-                    if (detection.Detected)
-                        _lblStatus.Text = $"Board DETECTED: {detection.CharucoIds?.Size ?? 0} corners, {detection.MarkerIds?.Size ?? 0} markers (need 6+)";
-                    else if (detection.MarkerIds?.Size >= 6)
-                        _lblStatus.Text = $"{detection.MarkerIds.Size} markers found but only {detection.CharucoIds?.Size ?? 0} ChArUco corners (need 6+). Check board config.";
-                    else if (detection.MarkerIds?.Size > 0)
-                        _lblStatus.Text = $"{detection.MarkerIds.Size} markers found (need 6+) - move board into view";
+                    if (isDetected)
+                        _lblStatus.Text = $"Board DETECTED: {cornerCount} corners, {markerCount} markers (need 6+)";
+                    else if (markerCount >= 6)
+                        _lblStatus.Text = $"{markerCount} markers found but only {cornerCount} ChArUco corners (need 6+). Check board config.";
+                    else if (markerCount > 0)
+                        _lblStatus.Text = $"{markerCount} markers found (need 6+) - move board into view";
                     else
                         _lblStatus.Text = "Board not detected";
                 }
@@ -254,7 +259,7 @@ public partial class LensCalibrationForm : Form
             if (store.BoardConfig == null) { rawCopy.Dispose(); return; }
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            var detection = engine.DetectBoard(rawCopy);
+            using var detection = engine.DetectBoard(rawCopy);
 
             if (!detection.Detected)
             {
@@ -290,7 +295,7 @@ public partial class LensCalibrationForm : Form
             if (store.BoardConfig == null) { rawCopy.Dispose(); return false; }
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            var detection = engine.DetectBoard(rawCopy);
+            using var detection = engine.DetectBoard(rawCopy);
 
             if (detection.Detected)
             {
@@ -372,9 +377,9 @@ public partial class LensCalibrationForm : Form
                         $"$J=G90 X{targetX:F1} Y{targetY:F1} F{feedRate:F0}");
                     SerialInterface.Instance.Write(cmd + "\n");
 
-                    try { await WaitForIdle(15000, token); }
+                    try { await WaitForPositionAndIdle(targetX, targetY, 15000, token); }
                     catch (OperationCanceledException) { break; }
-                    await Task.Delay(250, token);
+                    await Task.Delay(150, token);
 
                     bool detected = TryCaptureBoard();
                     int idx = r * cols + c + 1;
@@ -416,17 +421,22 @@ public partial class LensCalibrationForm : Form
         }
     }
 
-    private static async Task WaitForIdle(int timeoutMs, CancellationToken token)
+    private static async Task WaitForPositionAndIdle(float targetX, float targetY, int timeoutMs, CancellationToken token)
     {
         int waited = 0;
         while (waited < timeoutMs)
         {
             token.ThrowIfCancellationRequested();
             if (!SerialInterface.Instance.IsConnected) return;
-            if (SerialInterface.Instance.MachineState.Equals("Idle", StringComparison.OrdinalIgnoreCase))
+            SerialInterface.Instance.Write("?");
+            var pos = SerialInterface.Instance.MachinePosition;
+            float dx = pos.X - targetX;
+            float dy = pos.Y - targetY;
+            bool arrived = (dx * dx + dy * dy) <= 1.0f;
+            if (arrived && SerialInterface.Instance.MachineState.Equals("Idle", StringComparison.OrdinalIgnoreCase))
                 return;
-            await Task.Delay(100, token);
-            waited += 100;
+            await Task.Delay(50, token);
+            waited += 50;
         }
     }
 
@@ -457,7 +467,7 @@ public partial class LensCalibrationForm : Form
             }
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            var detection = engine.DetectBoard(rawCopy);
+            using var detection = engine.DetectBoard(rawCopy);
             if (!detection.Detected)
             {
                 MessageBox.Show(this, "ChArUco board not detected in the current view.", "Warning");
@@ -516,7 +526,7 @@ public partial class LensCalibrationForm : Form
 
             if (result == null)
             {
-                var detection = engine.DetectBoard(mat);
+                using var detection = engine.DetectBoard(mat);
                 string detail = detection.Detected
                     ? $"Board detected ({detection.CharucoIds!.Size} corners, {detection.MarkerIds!.Size} markers) but calibration optimization diverged.\n\nSingle-view calibration is unstable with strong lens distortion.\nUse the scan grid (Auto Capture) instead."
                     : detection.MarkerIds is { Size: > 0 }

@@ -205,6 +205,8 @@ public class EmulatorLogic
         string[] parts = line.ToUpper().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         float? newX = null, newY = null, newZ = null;
         bool isMove = false, isRapid = false;
+        bool isDwell = false;
+        float dwellSec = 0f;
         bool hasM3 = false, hasM4 = false, hasM5 = false, hasM30 = false;
 
         var culture = CultureInfo.InvariantCulture;
@@ -213,24 +215,43 @@ public class EmulatorLogic
         {
             if (part == "G0" || part == "G00") { isMove = true; isRapid = true; }
             if (part == "G1" || part == "G01") { isMove = true; isRapid = false; }
+            if (part == "G4" || part == "G04") { isDwell = true; }
             if (part == "G90") { IsAbsoluteMode = true; }
             if (part == "G91") { IsAbsoluteMode = false; }
 
             if (part.StartsWith("X") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float xv)) newX = xv;
             if (part.StartsWith("Y") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float yv)) newY = yv;
             if (part.StartsWith("Z") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float zv)) newZ = zv;
+            if (part.StartsWith("P") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float pv)) dwellSec = pv;
 
             if (part == "M3" || part == "M03") hasM3 = true;
             if (part == "M4" || part == "M04") hasM4 = true;
             if (part == "M5" || part == "M05") hasM5 = true;
             if (part == "M30") hasM30 = true;
 
-            if (part.StartsWith("S") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float sv)) SpindleSpeed = sv;
+            if (part.StartsWith("S") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float sv))
+            {
+                if (isDwell) dwellSec = sv;
+                else SpindleSpeed = sv;
+            }
             if (part.StartsWith("F") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float fv)) FeedRate = fv;
         }
 
         if (hasM3 || hasM4) { _laserModeActive = true; IsLaserOn = true; }
         if (hasM5 || hasM30) { _laserModeActive = false; IsLaserOn = false; if (hasM30) SpindleSpeed = 0; }
+
+        if (isDwell)
+        {
+            _moveCts?.Cancel();
+            _moveCts?.Dispose();
+            _moveCts = new CancellationTokenSource();
+            if (_laserModeActive && SpindleSpeed > 0)
+            {
+                BurnMark?.Invoke(X, Y, SpindleSpeed);
+            }
+            int ms = Math.Clamp((int)(dwellSec * 1000f), 10, 5000);
+            await Task.Delay(ms, _moveCts.Token);
+        }
 
         if (isMove && (newX.HasValue || newY.HasValue || newZ.HasValue))
         {

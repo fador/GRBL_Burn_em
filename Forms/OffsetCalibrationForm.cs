@@ -61,7 +61,14 @@ public partial class OffsetCalibrationForm : Form
             parts.Append($"Lens calibrated (RMSE={store.Intrinsics!.ReprojectionError:F2}). ");
 
         if (store.HasOffset)
-            parts.Append($"Offset: ({store.Offset!.OffsetX:F0},{store.Offset.OffsetY:F0},{store.Offset.OffsetZ:F0})mm. ");
+        {
+            parts.Append($"Offset: ({store.Offset!.OffsetX:F1},{store.Offset.OffsetY:F1},{store.Offset.OffsetZ:F1})mm. ");
+            if (_offsetX == 0 && _offsetY == 0 && _offsetZ == 0)
+            {
+                _lblOffset.Text = $"Offset: ({store.Offset.OffsetX:F1}, {store.Offset.OffsetY:F1}) mm";
+                _lblHeight.Text = $"Height: {store.Offset.OffsetZ:F1} mm";
+            }
+        }
 
         _lblInfo.Text = parts.ToString().Trim();
         _btnSave.Enabled = _offsetX != 0 || _offsetY != 0 || _offsetZ != 0;
@@ -245,8 +252,9 @@ public partial class OffsetCalibrationForm : Form
             var result = await System.Threading.Tasks.Task.Run(() =>
             {
                 using var mat = CameraCalibrationEngine.BitmapToMat(bmp);
+                var scaled = CameraCalibrationEngine.ScaleIntrinsics(intrinsics, mat.Width, mat.Height);
                 var engine = new CameraCalibrationEngine(boardConfig);
-                var pose = engine.SolveCameraPose(mat, intrinsics);
+                var pose = engine.SolveCameraPose(mat, scaled);
                 if (pose == null)
                 {
                     var detection = engine.DetectBoard(mat);
@@ -257,7 +265,7 @@ public partial class OffsetCalibrationForm : Form
 
             if (result.Item1 == null)
             {
-                var detection = result.Item2!;
+                using var detection = result.Item2!;
                 if (detection.MarkerIds == null || detection.MarkerIds.Size < 6)
                     MessageBox.Show(this,
                         $"Not enough ArUco markers found ({detection.MarkerIds?.Size ?? 0}/6). Move the camera so more of the board is visible.",

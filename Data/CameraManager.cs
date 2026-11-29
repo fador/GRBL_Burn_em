@@ -422,43 +422,63 @@ namespace grbl_burn_em.Data
 
         public void StartScan()
         {
-             var workW = AppConfiguration.Instance.WorkAreaWidth;
-             var workH = AppConfiguration.Instance.WorkAreaHeight;
+             var workW = AppConfiguration.Instance.ActiveProfile.WorkAreaWidth;
+             var workH = AppConfiguration.Instance.ActiveProfile.WorkAreaHeight;
              var job = new GridCaptureJob();
              Task.Run(() => job.Start(workW, workH));
         }
 
         public void CaptureCurrentFrame(float worldX, float worldY, float width, float height)
         {
-            var tcs = new TaskCompletionSource<Bitmap?>();
+            Task.Run(() => CaptureCurrentFrameAsync(worldX, worldY, width, height)).GetAwaiter().GetResult();
+        }
+
+        public async Task<bool> CaptureCurrentFrameAsync(float worldX, float worldY, float width, float height, CancellationToken token = default)
+        {
+            var tcs = new TaskCompletionSource<Bitmap?>(TaskCreationOptions.RunContinuationsAsynchronously);
             Action<Bitmap> handler = null!;
             handler = (bmp) =>
             {
-                tcs.TrySetResult(new Bitmap(bmp));
+                if (!tcs.TrySetResult(bmp))
+                {
+                    bmp.Dispose();
+                }
             };
 
             FrameReceived += handler;
-
-            bool gotFrame = tcs.Task.Wait(2000);
-            FrameReceived -= handler;
-
-            if (gotFrame && tcs.Task.Result != null)
+            try
             {
-                 var img = tcs.Task.Result;
-                 Bitmap frame = UndistortFrame(img);
-                 // Feather the edges (and mask the undistortion margins) so that
-                 // overlapping scan frames blend together without hard seams.
-                 var scaledIntrinsics = (CalibrationStore.Intrinsics != null && CalibrationStore.Intrinsics.IsValid)
-                     ? CameraCalibrationEngine.ScaleIntrinsics(CalibrationStore.Intrinsics, frame.Width, frame.Height)
-                     : null;
-                 Bitmap scanFrame = CameraCalibrationEngine.CreateScanFrame(frame, scaledIntrinsics);
-                 frame.Dispose();
-                 lock(_framesLock)
-                 {
-                     CapturedFrames.Add(new CapturedFrame(scanFrame, worldX, worldY, width, height));
-                 }
-                 img.Dispose();
+                var timeoutTask = Task.Delay(2000, token);
+                var completed = await Task.WhenAny(tcs.Task, timeoutTask).ConfigureAwait(false);
+                if (completed != tcs.Task)
+                {
+                    tcs.TrySetCanceled();
+                    return false;
+                }
             }
+            finally
+            {
+                FrameReceived -= handler;
+            }
+
+            var img = await tcs.Task.ConfigureAwait(false);
+            if (img == null) return false;
+
+            using (img)
+            using (Bitmap frame = UndistortFrame(img))
+            {
+                // Feather the edges (and mask the undistortion margins) so that
+                // overlapping scan frames blend together without hard seams.
+                var scaledIntrinsics = (CalibrationStore.Intrinsics != null && CalibrationStore.Intrinsics.IsValid)
+                    ? CameraCalibrationEngine.ScaleIntrinsics(CalibrationStore.Intrinsics, frame.Width, frame.Height)
+                    : null;
+                using Bitmap scanFrame = CameraCalibrationEngine.CreateScanFrame(frame, scaledIntrinsics);
+                lock (_framesLock)
+                {
+                    CapturedFrames.Add(new CapturedFrame(scanFrame, worldX, worldY, width, height));
+                }
+            }
+            return true;
         }
 
         public Bitmap UndistortFrame(Bitmap frame)

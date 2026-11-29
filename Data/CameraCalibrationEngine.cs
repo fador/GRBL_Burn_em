@@ -381,7 +381,8 @@ public class CameraCalibrationEngine
         float fovW = (float)(frameWidth * cameraHeightMm / fx);
         float fovH = (float)(frameHeight * cameraHeightMm / fy);
         float shiftX = (float)((frameWidth / 2.0 - cx) * cameraHeightMm / fx);
-        float shiftY = (float)((cy - frameHeight / 2.0) * cameraHeightMm / fy);
+        // Image +Y down maps to CNC +Y up in the flipped-camera convention.
+        float shiftY = (float)((frameHeight / 2.0 - cy) * cameraHeightMm / fy);
         return (fovW, fovH, shiftX, shiftY);
     }
 

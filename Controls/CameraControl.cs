@@ -264,6 +264,7 @@ namespace grbl_burn_em.Controls
              {
                  using var form = new WorkspaceScanForm();
                  form.ShowDialog(owner);
+                 SyncMountedAndWorkbench();
              });
 
              menu.Items.Add("-");
@@ -324,6 +325,22 @@ namespace grbl_burn_em.Controls
              var owner = FindForm();
              using var form = new WorkspaceScanForm();
              form.ShowDialog(owner);
+             SyncMountedAndWorkbench();
+        }
+
+        private void SyncMountedAndWorkbench()
+        {
+            _isLoadingSettings = true;
+            try
+            {
+                _chkMounted.Checked = AppConfiguration.Instance.CameraIsMounted;
+            }
+            finally
+            {
+                _isLoadingSettings = false;
+            }
+            UpdateUIState();
+            GetWorkbench()?.Invalidate();
         }
 
 
@@ -479,23 +496,53 @@ namespace grbl_burn_em.Controls
                     return;
                 }
 
+                PointF overlayPos = new PointF(config.CameraOverlayX, config.CameraOverlayY);
+                SizeF overlaySize = new SizeF(config.CameraOverlayWidth, config.CameraOverlayHeight);
+                Bitmap displayFrame = frame;
+
+                if (config.CameraIsMounted && store.HasOffset && store.HasIntrinsics && store.Offset!.OffsetZ > 0)
+                {
+                    if (Environment.TickCount64 - _lastOverlayProcessMs < 100)
+                    {
+                        frame.Dispose();
+                        return;
+                    }
+                    _lastOverlayProcessMs = Environment.TickCount64;
+
+                    var intrinsics = store.Intrinsics!;
+                    if (intrinsics.CameraMatrix != null && intrinsics.CameraMatrix.Length >= 9 &&
+                        intrinsics.CameraMatrix[0] > 0 && intrinsics.CameraMatrix[4] > 0)
+                    {
+                        var (fovW, fovH, shiftX, shiftY) = CameraCalibrationEngine.ComputeScanGeometry(
+                            intrinsics, store.Offset.OffsetZ, frame.Width, frame.Height);
+                        var headPos = SerialInterface.Instance.MachinePosition;
+                        float camX = headPos.X + store.Offset.OffsetX + shiftX;
+                        float camY = headPos.Y + store.Offset.OffsetY + shiftY;
+                        overlayPos = new PointF(camX - fovW / 2f, camY - fovH / 2f);
+                        overlaySize = new SizeF(fovW, fovH);
+
+                        displayFrame = CameraManager.Instance.UndistortFrame(frame);
+                        frame.Dispose();
+                    }
+                }
+
                 this.BeginInvoke(new Action(() =>
                 {
                     var wb = GetWorkbench();
                     if (wb != null && !_chkOverlay.IsDisposed)
                     {
                         // Prevent fighting over the same frame if multiple controls are open
-                        if (wb.OverlayImage == frame)
+                        if (wb.OverlayImage == displayFrame)
                         {
                             return;
                         }
 
                         var old = wb.OverlayImage;
-                        wb.OverlayImage = frame;
+                        wb.OverlayImage = displayFrame;
 
                         wb.OverlayImageOpacity = config.CameraOverlayOpacity;
-                        wb.OverlayImagePosition = new PointF(config.CameraOverlayX, config.CameraOverlayY);
-                        wb.OverlayImageSize = new SizeF(config.CameraOverlayWidth, config.CameraOverlayHeight);
+                        wb.OverlayImagePosition = overlayPos;
+                        wb.OverlayImageSize = overlaySize;
                         wb.OverlayIsRectified = false;
 
                         wb.Invalidate();
@@ -503,7 +550,7 @@ namespace grbl_burn_em.Controls
                     }
                     else
                     {
-                        frame.Dispose();
+                        displayFrame.Dispose();
                     }
                 }));
             }
