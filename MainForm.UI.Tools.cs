@@ -24,11 +24,14 @@ public partial class MainForm
         {
             var btn = new Button
             {
-                Size = new Size(50, 50),
-                Margin = new Padding(2),
+                Size = new Size(48, 48),
+                Margin = new Padding(1, 2, 1, 2),
                 Tag = kvp.Value.Type,
+                FlatStyle = FlatStyle.Flat,
                 BackgroundImageLayout = ImageLayout.Zoom
             };
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = SystemColors.ControlDark;
 
             // Load from Embedded Resource
             string resourceName = $"grbl_burn_em.Icons.{kvp.Value.Icon}";
@@ -73,7 +76,7 @@ public partial class MainForm
             if (_toolsPanel.IsDisposed) return;
             foreach (Control c in _toolsPanel.Controls)
             {
-                c.BackColor = (c.Tag is ToolType t && t == tool) ? Color.LightBlue : Color.FromName("Control");
+                c.BackColor = (c.Tag is ToolType t && t == tool) ? Color.LightSkyBlue : SystemColors.Control;
             }
         };
         ToolManager.Instance.ToolChanged += onToolChanged;

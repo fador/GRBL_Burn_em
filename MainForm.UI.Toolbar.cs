@@ -17,12 +17,7 @@ public partial class MainForm
             BackColor = Color.FromName("Control")
         };
         
-        // Row 1: Mouse Position
-        var tsRow1 = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top };
-        _lblMousePos = new ToolStripLabel("Mouse: 0.00, 0.00");
-        tsRow1.Items.Add(_lblMousePos);
-        
-        // Row 2: Properties
+        // Row 1: Properties
         var tsRow2 = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top };
         
         tsRow2.Items.Add(new ToolStripLabel("X:"));
@@ -49,11 +44,11 @@ public partial class MainForm
         _lblLayerInfo = new ToolStripLabel("-");
         tsRow2.Items.Add(_lblLayerInfo);
         
-        _topToolbarPanel.Controls.Add(tsRow1);
         _topToolbarPanel.Controls.Add(tsRow2);
         
-        // Row 3: Text Controls
-        var tsRow3 = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top };
+        // Row 2: Text Controls (shown contextually when a LaserText is selected)
+        _tsTextRow = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top, Visible = false };
+        var tsRow3 = _tsTextRow;
         
         tsRow3.Items.Add(new ToolStripLabel("Text:"));
         _txtContent = new ToolStripTextBox { Width = 150 };
@@ -71,14 +66,15 @@ public partial class MainForm
         _nudFontSize = new NumericUpDown { Width = 60, Minimum = 0.1m, Maximum = 10000, DecimalPlaces = 2 };
         tsRow3.Items.Add(new ToolStripControlHost(_nudFontSize));
         
-        _btnBold = new ToolStripButton ("B") { CheckOnClick = true, Font = new Font(this.Font, FontStyle.Bold) };
+        _btnBold = new ToolStripButton("B") { CheckOnClick = true, Font = new Font(this.Font, FontStyle.Bold), ToolTipText = "Bold" };
         tsRow3.Items.Add(_btnBold);
         
-        _btnItalic = new ToolStripButton ("I") { CheckOnClick = true, Font = new Font(this.Font, FontStyle.Italic) };
+        _btnItalic = new ToolStripButton("I") { CheckOnClick = true, Font = new Font(this.Font, FontStyle.Italic), ToolTipText = "Italic" };
         tsRow3.Items.Add(_btnItalic);
         
-        // Row 4: Path Controls [NEW]
-        var tsRow4 = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top };
+        // Row 3: Text-on-Path Controls (shown contextually when selected text is attached to a path)
+        _tsPathRow = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top, Visible = false };
+        var tsRow4 = _tsPathRow;
         
         tsRow4.Items.Add(new ToolStripLabel("Path Pos:"));
         _trkPathOffset = new TrackBar { Width = 200, Minimum = 0, Maximum = 1000, TickStyle = TickStyle.None, Height = 20 };

@@ -77,24 +77,38 @@ public partial class MainForm
             var menuStrip = new MenuStrip();
             var fileMenu = new ToolStripMenuItem("File");
 
-            fileMenu.DropDownItems.Add("New", null, (s, e) => 
+            var newItem = new ToolStripMenuItem("New", null, (s, e) =>
             {
+                if (ProjectState.Instance.Objects.Count > 0)
+                {
+                    var ans = MessageBox.Show(
+                        "Clear the current workspace and start a new project?",
+                        "New Project",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question);
+                    if (ans != DialogResult.Yes) return;
+                }
                 ProjectState.Instance.Objects.Clear();
+                ProjectState.Instance.SelectedObjects = new List<LaserObject>();
                 CommandManager.Instance.Clear();
+                UpdateSelectedObjects();
                 _workbench.Invalidate();
-            });
+            })
+            { ShortcutKeys = Keys.Control | Keys.N };
+            fileMenu.DropDownItems.Add(newItem);
 
-            fileMenu.DropDownItems.Add("Open", null, (s, e) => 
+            var openItem = new ToolStripMenuItem("Open...", null, (s, e) =>
             {
                 using var ofd = new OpenFileDialog { Filter = "Laser Project|*.json" };
-                if (ofd.ShowDialog() == DialogResult.OK)
+                if (ofd.ShowDialog(this) == DialogResult.OK)
                 {
                     try
                     {
                         ProjectSerializer.Load(ofd.FileName);
                         CommandManager.Instance.Clear();
-                        InitializeLayers(); 
+                        InitializeLayers();
                         _layerList.Refresh();
+                        UpdateSelectedObjects();
                         _workbench.Invalidate();
                     }
                     catch (Exception ex)
@@ -102,36 +116,56 @@ public partial class MainForm
                         MessageBox.Show($"Failed to open project: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                 }
-            });
+            })
+            { ShortcutKeys = Keys.Control | Keys.O };
+            fileMenu.DropDownItems.Add(openItem);
 
-            fileMenu.DropDownItems.Add("Save", null, (s, e) => 
+            var saveItem = new ToolStripMenuItem("Save...", null, (s, e) =>
             {
                 using var sfd = new SaveFileDialog { Filter = "Laser Project|*.json" };
-                if (sfd.ShowDialog() == DialogResult.OK)
+                if (sfd.ShowDialog(this) == DialogResult.OK)
                 {
                     ProjectSerializer.Save(sfd.FileName);
                 }
-            });
+            })
+            { ShortcutKeys = Keys.Control | Keys.S };
+            fileMenu.DropDownItems.Add(saveItem);
 
             fileMenu.DropDownItems.Add(new ToolStripSeparator());
-            fileMenu.DropDownItems.Add("Import File", null, (s, e) => ImportFile());
+            var importItem = new ToolStripMenuItem("Import File...", null, (s, e) => ImportFile())
+            { ShortcutKeys = Keys.Control | Keys.I };
+            fileMenu.DropDownItems.Add(importItem);
             fileMenu.DropDownItems.Add("Export SVG...", null, (s, e) => ExportSvg());
             fileMenu.DropDownItems.Add(new ToolStripSeparator());
-            fileMenu.DropDownItems.Add("Options", null, (s, e) => 
+            fileMenu.DropDownItems.Add("Options...", null, (s, e) =>
             {
                 using var dlg = new OptionsForm(GetRegisteredGeneratorNames());
-                dlg.ShowDialog();
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    _refreshDeviceProfiles?.Invoke();
+                    _workbench.Invalidate();
+                }
             });
+            fileMenu.DropDownItems.Add(new ToolStripSeparator());
+            fileMenu.DropDownItems.Add(new ToolStripMenuItem("Exit", null, (s, e) => this.Close())
+            { ShortcutKeys = Keys.Alt | Keys.F4 });
             menuStrip.Items.Add(fileMenu);
 
             var editMenu = new ToolStripMenuItem("Edit");
             ((ToolStripMenuItem)editMenu.DropDownItems.Add("Undo", null, (s, e) => CommandManager.Instance.Undo())).ShortcutKeys = Keys.Control | Keys.Z;
             ((ToolStripMenuItem)editMenu.DropDownItems.Add("Redo", null, (s, e) => CommandManager.Instance.Redo())).ShortcutKeys = Keys.Control | Keys.Y;
             editMenu.DropDownItems.Add(new ToolStripSeparator());
-            editMenu.DropDownItems.Add("Copy", null, (s, e) => CopySelection());
-            editMenu.DropDownItems.Add("Paste", null, (s, e) => PasteSelection());
-            editMenu.DropDownItems.Add("Delete", null, (s, e) => DeleteSelection());
-            
+            ((ToolStripMenuItem)editMenu.DropDownItems.Add("Copy", null, (s, e) => CopySelection())).ShortcutKeys = Keys.Control | Keys.C;
+            ((ToolStripMenuItem)editMenu.DropDownItems.Add("Paste", null, (s, e) => PasteSelection())).ShortcutKeys = Keys.Control | Keys.V;
+            ((ToolStripMenuItem)editMenu.DropDownItems.Add("Delete", null, (s, e) => DeleteSelection())).ShortcutKeys = Keys.Delete;
+            editMenu.DropDownItems.Add(new ToolStripSeparator());
+            ((ToolStripMenuItem)editMenu.DropDownItems.Add("Select All", null, (s, e) =>
+            {
+                ProjectState.Instance.SelectedObjects = ProjectState.Instance.Objects.ToList();
+                UpdateSelectedObjects();
+                _workbench.Invalidate();
+            })).ShortcutKeys = Keys.Control | Keys.A;
+
             menuStrip.Items.Add(editMenu);
 
             var layersMenu = new ToolStripMenuItem("Layers");
@@ -142,44 +176,48 @@ public partial class MainForm
             insertMenu.DropDownItems.Add("Mathematical Shape...", null, (s, e) => ShowMathShapeDialog());
             menuStrip.Items.Add(insertMenu);
 
-            var toolMenu = new ToolStripMenuItem("Tool");
-            toolMenu.DropDownItems.Add("Edit text", null, (s, e) => EditText());
+            var toolMenu = new ToolStripMenuItem("Tools");
+            toolMenu.DropDownItems.Add("Edit Text...", null, (s, e) => EditText());
             toolMenu.DropDownItems.Add(new ToolStripSeparator());
             toolMenu.DropDownItems.Add("Mask Image with Shape", null, (s, e) => MaskSelectedImage());
             toolMenu.DropDownItems.Add("Unmask Image", null, (s, e) => UnmaskSelectedImage());
             toolMenu.DropDownItems.Add(new ToolStripSeparator());
-            toolMenu.DropDownItems.Add("Camera Settings", null, (s, e) => 
+            toolMenu.DropDownItems.Add("Camera Settings...", null, (s, e) =>
             {
                 var frm = new CameraSettingsForm();
                 frm.Show(this);
             });
-            
-            toolMenu.DropDownItems.Add("Stop Camera", null, async (s, e) => 
+
+            toolMenu.DropDownItems.Add("Stop Camera", null, async (s, e) =>
             {
                 await CameraManager.Instance.StopCameraAsync();
             });
-            
+
             toolMenu.DropDownItems.Add(new ToolStripSeparator());
-            toolMenu.DropDownItems.Add("Group", null, (s, e) => GroupSelection());
-            toolMenu.DropDownItems.Add("Ungroup", null, (s, e) => UngroupSelection());
-            toolMenu.DropDownItems.Add("Array Modifier", null, (s, e) => ShowArrayModifierDialog());
+            ((ToolStripMenuItem)toolMenu.DropDownItems.Add("Group", null, (s, e) => GroupSelection())).ShortcutKeys = Keys.Control | Keys.G;
+            ((ToolStripMenuItem)toolMenu.DropDownItems.Add("Ungroup", null, (s, e) => UngroupSelection())).ShortcutKeys = Keys.Control | Keys.Shift | Keys.G;
+            toolMenu.DropDownItems.Add("Array Modifier...", null, (s, e) => ShowArrayModifierDialog());
             toolMenu.DropDownItems.Add("Nesting / Packing...", null, (s, e) => ShowNestingDialog());
             toolMenu.DropDownItems.Add(new ToolStripSeparator());
             toolMenu.DropDownItems.Add("Attach to Path", null, (s, e) => AttachSelectedTextToPath());
             toolMenu.DropDownItems.Add("Detach from Path", null, (s, e) => DetachSelectedTextFromPath());
             toolMenu.DropDownItems.Add(new ToolStripSeparator());
-            toolMenu.DropDownItems.Add("Power/Speed Calibration", null, (s, e) => ShowPowerSpeedCalibrationDialog());
+            toolMenu.DropDownItems.Add("Power/Speed Calibration...", null, (s, e) => ShowPowerSpeedCalibrationDialog());
 
             menuStrip.Items.Add(toolMenu);
 
-            var aboutMenu = new ToolStripMenuItem("About");
-            aboutMenu.DropDownItems.Add("About", null, (s, e) => 
+            var helpMenu = new ToolStripMenuItem("Help");
+            helpMenu.DropDownItems.Add("About GRBL Burn'Em...", null, (s, e) =>
             {
-                using var dlg = new OptionsForm();
-                dlg.SelectTab("About");
-                dlg.ShowDialog();
+                using var dlg = new AboutForm();
+                dlg.ShowDialog(this);
             });
-            menuStrip.Items.Add(aboutMenu);
+            helpMenu.DropDownItems.Add("Replay Splash Screen", null, (s, e) =>
+            {
+                using var splash = new SplashForm();
+                splash.ShowDialog(this);
+            });
+            menuStrip.Items.Add(helpMenu);
 
             this.MainMenuStrip = menuStrip;
             this.Controls.Add(menuStrip);
@@ -200,17 +238,29 @@ public partial class MainForm
             _statusStrip = new StatusStrip();
             _lblStatusConnection = new ToolStripStatusLabel("Disconnected") { ForeColor = Color.Red };
             _lblStatusState = new ToolStripStatusLabel("State: Unknown");
-            _lblStatusPos = new ToolStripStatusLabel("Pos: 0,0");
+            _lblStatusPos = new ToolStripStatusLabel("Pos: 0.000, 0.000");
+            _lblMousePos = new ToolStripStatusLabel("Mouse: 0.00, 0.00");
             _progressBar = new ToolStripProgressBar { Width = 100, Visible = false };
-            
-            _statusStrip.Items.AddRange(new ToolStripItem[] { _lblStatusConnection, new ToolStripSeparator(), _lblStatusState, new ToolStripSeparator(), _lblStatusPos, new ToolStripSeparator(), _progressBar });
+
+            _statusStrip.Items.AddRange(new ToolStripItem[]
+            {
+                _lblStatusConnection,
+                new ToolStripSeparator(),
+                _lblStatusState,
+                new ToolStripSeparator(),
+                _lblStatusPos,
+                new ToolStripSeparator(),
+                _lblMousePos,
+                new ToolStripSeparator(),
+                _progressBar
+            });
             this.Controls.Add(_statusStrip);
 
             _toolsPanel = new FlowLayoutPanel
             {
                 Dock = DockStyle.Left,
                 Width = 60,
-                BackColor = Color.Gray,
+                BackColor = SystemColors.ControlLight,
                 FlowDirection = FlowDirection.TopDown,
                 Padding = new Padding(5)
             };
@@ -221,8 +271,8 @@ public partial class MainForm
             {
                 Dock = DockStyle.Right,
                 Width = 300,
-                Orientation = Orientation.Horizontal,
-                SplitterDistance = 150
+                Height = 600,
+                Orientation = Orientation.Horizontal
             };
 
             _rightTabControl = new TabControl { Dock = DockStyle.Fill };
@@ -501,12 +551,19 @@ public partial class MainForm
             
             var grpJog = new GroupBox { Text = "Jog", Width = 250, Height = 120 };
             var gridJog = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3 };
-            
+            gridJog.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3333f));
+            gridJog.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3333f));
+            gridJog.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3333f));
+            gridJog.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3333f));
+            gridJog.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3333f));
+            gridJog.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3333f));
+
             var btnYPlus = new Button { Text = "Y+", Dock = DockStyle.Fill };
             var btnYMinus = new Button { Text = "Y-", Dock = DockStyle.Fill };
             var btnXPlus = new Button { Text = "X+", Dock = DockStyle.Fill };
             var btnXMinus = new Button { Text = "X-", Dock = DockStyle.Fill };
             var btnHome = new Button { Text = "H", Dock = DockStyle.Fill, BackColor = Color.LightBlue };
+            _toolTip.SetToolTip(btnHome, "Home Machine ($H)");
             
             gridJog.Controls.Add(btnYPlus, 1, 0);
             gridJog.Controls.Add(btnXMinus, 0, 1);
@@ -552,6 +609,7 @@ public partial class MainForm
 
             var grpFire = new GroupBox { Text = "Testing", Width = 250, Height = 80 };
             var btnFire = new Button { Text = "FIRE (Low Power)", Dock = DockStyle.Fill, BackColor = Color.Salmon };
+            _toolTip.SetToolTip(btnFire, "Toggle low-power test laser (M3 S10 / M5)");
             bool isFiring = false;
             btnFire.Click += (s, e) => 
             {
@@ -736,7 +794,15 @@ public partial class MainForm
             InitializeControlPanel();
             rightSplit.Panel2.Controls.Add(_controlPanel);
 
-            this.Load += (s, e) => { rightSplit.SplitterDistance = 150; };
+            this.Load += (s, e) =>
+            {
+                if (rightSplit.Height > 360)
+                {
+                    rightSplit.Panel1MinSize = 150;
+                    rightSplit.Panel2MinSize = 180;
+                    rightSplit.SplitterDistance = Math.Clamp(260, 150, rightSplit.Height - 180);
+                }
+            };
             this.Controls.Add(rightSplit);
             this.Controls.Add(_workbench);
             

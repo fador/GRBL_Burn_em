@@ -36,8 +36,11 @@ public partial class MainForm : Form
     private ToolStripStatusLabel _lblStatusPos = null!;
     private ToolStripProgressBar _progressBar = null!;
     
-    // Top Toolbar Controls
-    private ToolStripLabel _lblMousePos = null!;
+    // Top Toolbar & Status Controls
+    private ToolStripStatusLabel _lblMousePos = null!;
+    private ToolStrip? _tsTextRow;
+    private ToolStrip? _tsPathRow;
+    private Action? _refreshDeviceProfiles;
     private NumericUpDown _nudPosX = null!;
     private NumericUpDown _nudPosY = null!;
     private NumericUpDown _nudSizeW = null!;

@@ -378,6 +378,7 @@ public partial class MainForm
             // Text Toolbar
             if (obj is LaserText txt)
             {
+                if (_tsTextRow != null) _tsTextRow.Visible = true;
                 _txtContent.Enabled = true;
                 _cmbFont.Enabled = true;
                 _nudFontSize.Enabled = true;
@@ -406,6 +407,7 @@ public partial class MainForm
 
                 if (txt.PathId != Guid.Empty)
                 {
+                    if (_tsPathRow != null) _tsPathRow.Visible = true;
                     _trkPathOffset.Enabled = true;
                     var pathObj = ProjectState.Instance.Objects.FirstOrDefault(o => o.Id == txt.PathId);
                     if (pathObj != null)
@@ -428,12 +430,15 @@ public partial class MainForm
                 }
                 else
                 {
+                    if (_tsPathRow != null) _tsPathRow.Visible = false;
                     _trkPathOffset.Enabled = false;
                     _trkPathOffset.Value = 0;
                 }
             }
             else
             {
+                if (_tsTextRow != null) _tsTextRow.Visible = false;
+                if (_tsPathRow != null) _tsPathRow.Visible = false;
                 _txtContent.Enabled = false;
                 _cmbFont.Enabled = false;
                 _nudFontSize.Enabled = false;
@@ -463,6 +468,8 @@ public partial class MainForm
         }
         else
         {
+            if (_tsTextRow != null) _tsTextRow.Visible = false;
+            if (_tsPathRow != null) _tsPathRow.Visible = false;
             _nudPosX.Enabled = false;
             _nudPosY.Enabled = false;
             _nudSizeW.Enabled = false;
