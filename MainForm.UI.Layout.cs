@@ -8,6 +8,8 @@ namespace grbl_burn_em;
 
 public partial class MainForm
 {
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+    private static extern bool DestroyIcon(IntPtr handle);
 
     private void SetupCustomLayout()
     {
@@ -25,7 +27,16 @@ public partial class MainForm
                    {
                        using (var bmp = new Bitmap(stream))
                        {
-                           this.Icon = Icon.FromHandle(bmp.GetHicon());
+                           IntPtr hIcon = bmp.GetHicon();
+                           try
+                           {
+                               using var tmpIcon = Icon.FromHandle(hIcon);
+                               this.Icon = (Icon)tmpIcon.Clone();
+                           }
+                           finally
+                           {
+                               DestroyIcon(hIcon);
+                           }
                        }
                    }
                }
@@ -533,7 +544,11 @@ public partial class MainForm
             btnYMinus.Click += (s, e) => sendJog("Y", "-");
             btnXPlus.Click += (s, e) => sendJog("X", "+");
             btnXMinus.Click += (s, e) => sendJog("X", "-");
-            btnHome.Click += (s, e) => SerialInterface.Instance.Write("$H\n");
+            btnHome.Click += (s, e) =>
+            {
+                if (!SerialInterface.Instance.IsConnected) return;
+                SerialInterface.Instance.Write("$H\n");
+            };
 
             var grpFire = new GroupBox { Text = "Testing", Width = 250, Height = 80 };
             var btnFire = new Button { Text = "FIRE (Low Power)", Dock = DockStyle.Fill, BackColor = Color.Salmon };

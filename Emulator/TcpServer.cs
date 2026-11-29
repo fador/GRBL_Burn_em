@@ -12,6 +12,7 @@ public class TcpServer
 
     private TcpListener? _listener;
     private TcpClient? _client;
+    private CancellationTokenSource? _listenCts;
     public bool IsConnected => _client != null && _client.Connected;
 
     private readonly ConcurrentQueue<string> _commandQueue = new();
@@ -22,10 +23,19 @@ public class TcpServer
     {
         try
         {
-            _listener = new TcpListener(IPAddress.Any, port);
-            _listener.Start();
+            _listenCts?.Cancel();
+            _listenCts?.Dispose();
+            try { _listener?.Stop(); } catch { }
+            try { _client?.Close(); } catch { }
+            _client = null;
+
+            _listenCts = new CancellationTokenSource();
+            var listener = new TcpListener(IPAddress.Any, port);
+            listener.Start();
+            _listener = listener;
             Log?.Invoke($"Server starting on {port}...");
-            Task.Run(ListenLoop);
+            var token = _listenCts.Token;
+            _ = Task.Run(() => ListenLoop(listener, token));
         }
         catch (Exception ex)
         {
@@ -37,13 +47,14 @@ public class TcpServer
     public bool TryDequeueLine(out string? line) => _commandQueue.TryDequeue(out line);
     public void ClearQueue() { while (_commandQueue.TryDequeue(out _)) { } }
 
-    private async Task ListenLoop()
+    private async Task ListenLoop(TcpListener listener, CancellationToken token)
     {
-        while (true)
+        while (!token.IsCancellationRequested)
         {
+            TcpClient? client = null;
             try
             {
-                var client = await _listener!.AcceptTcpClientAsync();
+                client = await listener.AcceptTcpClientAsync(token);
                 Log?.Invoke("Client Connected!");
                 _client = client;
 
@@ -53,9 +64,9 @@ public class TcpServer
                 var lineBuffer = new StringBuilder();
                 byte[] buffer = new byte[4096];
 
-                while (client.Connected)
+                while (!token.IsCancellationRequested && client.Connected)
                 {
-                    int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
+                    int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, token);
                     if (bytesRead == 0) break;
 
                     string data = Encoding.ASCII.GetString(buffer, 0, bytesRead);
@@ -64,14 +75,22 @@ public class TcpServer
                     ProcessBuffer(lineBuffer);
                 }
             }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
             catch (Exception ex)
             {
-                Log?.Invoke($"Client Error: {ex.Message}");
+                if (!token.IsCancellationRequested)
+                    Log?.Invoke($"Client Error: {ex.Message}");
             }
             finally
             {
-                _client?.Close();
-                _client = null;
+                client?.Close();
+                if (ReferenceEquals(_client, client))
+                {
+                    _client = null;
+                }
                 ClearQueue();
                 Log?.Invoke("Client Disconnected");
             }
@@ -85,8 +104,13 @@ public class TcpServer
         while (true)
         {
             int qIdx = buf.IndexOf('?');
+            int rstIdx = buf.IndexOf('\u0018');
             int nIdx = buf.IndexOf('\n');
-            int idx = (qIdx >= 0 && (nIdx < 0 || qIdx < nIdx)) ? qIdx : nIdx;
+
+            int idx = -1;
+            if (qIdx >= 0) idx = qIdx;
+            if (rstIdx >= 0 && (idx < 0 || rstIdx < idx)) idx = rstIdx;
+            if (nIdx >= 0 && (idx < 0 || nIdx < idx)) idx = nIdx;
             if (idx < 0) break;
 
             if (idx == nIdx)
@@ -102,17 +126,20 @@ public class TcpServer
             }
             else
             {
+                string rtCmd = (idx == qIdx) ? "?" : "\u0018";
                 string before = buf.Substring(0, idx).TrimEnd('\r', ' ');
                 buf = buf.Substring(idx + 1);
 
                 if (!string.IsNullOrEmpty(before))
                 {
-                    lineBuffer.Clear();
-                    lineBuffer.Append(before);
-                    ProcessBuffer(lineBuffer);
-                    buf = lineBuffer.ToString();
+                    var subBuffer = new StringBuilder(before);
+                    ProcessBuffer(subBuffer);
+                    if (subBuffer.Length > 0)
+                    {
+                        buf = subBuffer.ToString() + buf;
+                    }
                 }
-                EmulatorLogic.Instance.ParseLine("?");
+                EmulatorLogic.Instance.ParseLine(rtCmd);
             }
         }
 

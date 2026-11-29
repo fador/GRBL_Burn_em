@@ -96,6 +96,18 @@ public abstract class LaserObject
 
         return new RectangleF(minX, minY, maxX - minX, maxY - minY);
     }
+
+    protected PointF InverseRotatePoint(PointF point)
+    {
+        if (Rotation == 0) return point;
+        float cx = Position.X + Size.Width / 2f;
+        float cy = Position.Y + Size.Height / 2f;
+        using var m = new Matrix();
+        m.RotateAt(-Rotation, new PointF(cx, cy));
+        var pts = new[] { point };
+        m.TransformPoints(pts);
+        return pts[0];
+    }
 }
 
 // ... (Existing classes: LaserPath, LaserRectangle, etc.) ...
@@ -136,44 +148,20 @@ public class LaserCircle : LaserObject
 
     public override bool HitTest(PointF point, float tolerance)
     {
-        // Hit test for the outline of the ellipse
-        // Simplified: Check if point is close to the ellipse equation
-        
-        float h = Position.X + Size.Width / 2f;
-        float k = Position.Y + Size.Height / 2f;
         float a = Size.Width / 2f;
         float b = Size.Height / 2f;
-
         if (a <= 0 || b <= 0) return false;
 
-        // Normalize point relative to center
-        float x = point.X - h;
-        float y = point.Y - k;
+        PointF testPoint = InverseRotatePoint(point);
 
-        // Ellipse equation: (x/a)^2 + (y/b)^2 = 1
-        float val = (x * x) / (a * a) + (y * y) / (b * b);
-        
-        // We want to check if val is close to 1
-        // How close? tolerance related.
-        // It's non-linear.
-        // Better: Check if inside outer boundary (radius+tol) AND outside inner boundary (radius-tol)
-        
-        // Let's use GraphicsPath for robust checking? Expensive?
-        // Let's implement bounding box check first
-        if (!GetBounds().Contains(point)) return false; // Optimization
+        if (testPoint.X < Position.X - tolerance || testPoint.X > Position.X + Size.Width + tolerance ||
+            testPoint.Y < Position.Y - tolerance || testPoint.Y > Position.Y + Size.Height + tolerance)
+            return false;
 
-        // Approximate with ring
-        // Transform point to unit circle space?
-        // x' = x/a, y' = y/b. dist = sqrt(x'^2 + y'^2). should be approx 1.
-        // But tolerance is in world units, not unit space.
-        
-        // Simple approximation: Closest point on ellipse is hard.
-        // Let's rely on loose check or "Contains" if filled? But it's hollow.
-        // Use GraphicsPath IsOutlineVisible
         using var path = new GraphicsPath();
         path.AddEllipse(Position.X, Position.Y, Size.Width, Size.Height);
         using var pen = new Pen(Color.Black, tolerance);
-        return path.IsOutlineVisible(point, pen);
+        return path.IsOutlineVisible(testPoint, pen);
     }
 
     public override LaserObject Clone()
@@ -338,20 +326,22 @@ public class LaserRectangle : LaserObject
     
     public override bool HitTest(PointF point, float tolerance)
     {
+         PointF testPoint = InverseRotatePoint(point);
+
          // Edge-only hit test for Laser Cutting (Hollow)
          float l = Position.X;
          float t = Position.Y;
          float r = l + Size.Width;
          float b = t + Size.Height;
          
-         if (point.X < l - tolerance || point.X > r + tolerance || point.Y < t - tolerance || point.Y > b + tolerance) 
+         if (testPoint.X < l - tolerance || testPoint.X > r + tolerance || testPoint.Y < t - tolerance || testPoint.Y > b + tolerance) 
              return false;
              
          // Check distance to 4 lines
-         bool hitLeft = Math.Abs(point.X - l) <= tolerance && point.Y >= t - tolerance && point.Y <= b + tolerance;
-         bool hitRight = Math.Abs(point.X - r) <= tolerance && point.Y >= t - tolerance && point.Y <= b + tolerance;
-         bool hitTop = Math.Abs(point.Y - t) <= tolerance && point.X >= l - tolerance && point.X <= r + tolerance;
-         bool hitBottom = Math.Abs(point.Y - b) <= tolerance && point.X >= l - tolerance && point.X <= r + tolerance;
+         bool hitLeft = Math.Abs(testPoint.X - l) <= tolerance && testPoint.Y >= t - tolerance && testPoint.Y <= b + tolerance;
+         bool hitRight = Math.Abs(testPoint.X - r) <= tolerance && testPoint.Y >= t - tolerance && testPoint.Y <= b + tolerance;
+         bool hitTop = Math.Abs(testPoint.Y - t) <= tolerance && testPoint.X >= l - tolerance && testPoint.X <= r + tolerance;
+         bool hitBottom = Math.Abs(testPoint.Y - b) <= tolerance && testPoint.X >= l - tolerance && testPoint.X <= r + tolerance;
          
          return hitLeft || hitRight || hitTop || hitBottom;
     }
@@ -424,11 +414,19 @@ public class LaserImage : LaserObject, IDisposable
                         clipPath = new GraphicsPath();
                         clipPath.AddRectangle(new RectangleF(r.Position, r.Size));
                     }
+                    else if (maskObj is LaserPath lp && lp.Points.Count > 1)
+                    {
+                        clipPath = new GraphicsPath();
+                        clipPath.AddLines(lp.Points.ToArray());
+                        clipPath.CloseFigure();
+                    }
                     
                     if (clipPath != null)
                     {
-                        g.SetClip(clipPath); 
-                        // Note: clipPath needs disposal?
+                        using (clipPath)
+                        {
+                            g.SetClip(clipPath);
+                        }
                     }
                 }
             }
@@ -473,8 +471,8 @@ public class LaserImage : LaserObject, IDisposable
 
     public override bool HitTest(PointF point, float tolerance)
     {
-        // For Image, we generally want selection if inside
-        return new RectangleF(Position, Size).Contains(point);
+        PointF testPoint = InverseRotatePoint(point);
+        return new RectangleF(Position, Size).Contains(testPoint);
     }
 
     public override LaserObject Clone()
@@ -491,7 +489,8 @@ public class LaserImage : LaserObject, IDisposable
             Position = this.Position,
             Rotation = this.Rotation,
             Size = this.Size,
-            ImagePath = this.ImagePath
+            ImagePath = this.ImagePath,
+            MaskId = this.MaskId
         };
         if (this.Image != null)
         {
@@ -521,6 +520,18 @@ public class LaserText : LaserObject
         Name = "Text";
     }
 
+    private static FontFamily CreateFontFamilySafe(string fontName)
+    {
+        try
+        {
+            return new FontFamily(fontName);
+        }
+        catch
+        {
+            return new FontFamily(FontFamily.GenericSansSerif.Name);
+        }
+    }
+
     public void UpdateTextSize()
     {
         if (PathId != Guid.Empty)
@@ -530,7 +541,7 @@ public class LaserText : LaserObject
         }
 
         using (var gp = new GraphicsPath())
-        using (var family = new FontFamily(FontName))
+        using (var family = CreateFontFamilySafe(FontName))
         {
             float emSize = FontSize;
             gp.AddString(Text, family, (int)FontStyle, emSize, new PointF(0, 0), StringFormat.GenericTypographic);
@@ -555,7 +566,7 @@ public class LaserText : LaserObject
         var backbonePointsList = PathWarp.FlattenPath(pathObj);
         if (backbonePointsList.Count < 2) return;
 
-        var family = new FontFamily(FontName);
+        using var family = CreateFontFamilySafe(FontName);
         float emSize = FontSize;
 
         using var gp = new GraphicsPath();
@@ -686,28 +697,28 @@ public class LaserText : LaserObject
                  // Create Text Path at 0,0 locally
                  var gp = new GraphicsPath();
                  
-                     var family = new FontFamily(FontName);
-                     float emSize = FontSize; 
+                 using var family = CreateFontFamilySafe(FontName);
+                 float emSize = FontSize; 
 
-                     var sf = StringFormat.GenericTypographic;
-                     gp.AddString(Text, family, (int)FontStyle, emSize, new PointF(0, 0), sf);
-                     
-                     // Fix Orientation: AddString is Top-Down. World is Y-Up.
-                     float emHeight = family.GetEmHeight(FontStyle);
-                     float cellAscent = family.GetCellAscent(FontStyle);
-                     
-                     // Convert to World Units
-                     float baselineY = (emSize * cellAscent) / emHeight;
-                     
-                     using (var m = new System.Drawing.Drawing2D.Matrix())
-                     {
-                         float finalYShift = -baselineY - VerticalOffset; 
-                         m.Translate(0, finalYShift);
-                         m.Scale(1, -1);
-                         if (UpsideDown) m.Scale(1, -1);
-                         m.Rotate(Rotation);
-                         gp.Transform(m);
-                     }
+                 var sf = StringFormat.GenericTypographic;
+                 gp.AddString(Text, family, (int)FontStyle, emSize, new PointF(0, 0), sf);
+                 
+                 // Fix Orientation: AddString is Top-Down. World is Y-Up.
+                 float emHeight = family.GetEmHeight(FontStyle);
+                 float cellAscent = family.GetCellAscent(FontStyle);
+                 
+                 // Convert to World Units
+                 float baselineY = (emSize * cellAscent) / emHeight;
+                 
+                 using (var m = new System.Drawing.Drawing2D.Matrix())
+                 {
+                     float finalYShift = -baselineY - VerticalOffset; 
+                     m.Translate(0, finalYShift);
+                     m.Scale(1, -1, MatrixOrder.Append);
+                     if (UpsideDown) m.Scale(1, -1, MatrixOrder.Append);
+                     m.Rotate(Rotation, MatrixOrder.Append);
+                     gp.Transform(m);
+                 }
                      
                      // Get backbone
                      var backbonePointsList = PathWarp.FlattenPath(pathObj);
@@ -888,10 +899,10 @@ public class LaserText : LaserObject
 
     public override bool HitTest(PointF point, float tolerance)
     {
-        // Simple bounding box hit test
-        // WARN: If warped, Position/Size might not be accurate!
-        // We should update Position/Size when attaching?
-        return new RectangleF(Position, Size).Contains(point);
+        var bounds = GetBounds();
+        if (bounds.IsEmpty) return false;
+        bounds.Inflate(tolerance, tolerance);
+        return bounds.Contains(point);
     }
 
     public override LaserObject Clone()
@@ -904,6 +915,7 @@ public class LaserText : LaserObject
             IsEnabled = this.IsEnabled,
             Power = this.Power,
             Speed = this.Speed,
+            Mode = this.Mode,
             Position = this.Position,
             Rotation = this.Rotation,
             Size = this.Size,
@@ -912,7 +924,12 @@ public class LaserText : LaserObject
             FontSize = this.FontSize,
             FontStyle = this.FontStyle,
             PathId = this.PathId,
-            PathOffset = this.PathOffset
+            PathOffset = this.PathOffset,
+            VerticalOffset = this.VerticalOffset,
+            ReversePath = this.ReversePath,
+            UpsideDown = this.UpsideDown,
+            WarpMethod = this.WarpMethod,
+            Anchor = this.Anchor
         };
         return clone;
     }
@@ -1024,6 +1041,7 @@ public class LaserBezier : LaserObject
             IsEnabled = this.IsEnabled,
             Power = this.Power,
             Speed = this.Speed,
+            Mode = this.Mode,
             Position = this.Position,
             Rotation = this.Rotation,
             Size = this.Size,

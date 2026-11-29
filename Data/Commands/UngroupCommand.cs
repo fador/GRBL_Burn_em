@@ -4,6 +4,7 @@
  *
  * This file is part of the GRBL Burn'Em laser control software
  */
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -13,6 +14,7 @@ public class UngroupCommand : ICommand
 {
     private readonly List<LaserGroup> _groupsToUngroup;
     private readonly Dictionary<LaserGroup, List<LaserObject>> _groupChildren = new();
+    private readonly Dictionary<LaserGroup, List<LaserObject>> _unpackedChildren = new();
     
     public string Description => "Ungroup objects";
 
@@ -32,8 +34,16 @@ public class UngroupCommand : ICommand
         foreach(var grp in _groupsToUngroup)
         {
             ProjectState.Instance.RemoveObject(grp);
+
+            if (!_unpackedChildren.TryGetValue(grp, out var unpacked))
+            {
+                unpacked = Math.Abs(grp.Rotation) > 0.001f
+                    ? LaserGroup.CreateRotatedChildren(grp)
+                    : new List<LaserObject>(_groupChildren[grp]);
+                _unpackedChildren[grp] = unpacked;
+            }
             
-            foreach(var child in _groupChildren[grp])
+            foreach(var child in unpacked)
             {
                 child.Parent = null;
                 ProjectState.Instance.AddObject(child);
@@ -49,9 +59,15 @@ public class UngroupCommand : ICommand
         // Re-create groups
         foreach(var grp in _groupsToUngroup)
         {
+            if (_unpackedChildren.TryGetValue(grp, out var unpacked))
+            {
+                foreach(var child in unpacked)
+                {
+                    ProjectState.Instance.RemoveObject(child);
+                }
+            }
             foreach(var child in _groupChildren[grp])
             {
-                ProjectState.Instance.RemoveObject(child);
                 child.Parent = grp;
             }
             ProjectState.Instance.AddObject(grp);

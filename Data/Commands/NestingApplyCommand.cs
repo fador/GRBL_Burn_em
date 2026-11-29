@@ -39,6 +39,10 @@ namespace grbl_burn_em.Data.Commands
             {
                 oldState.Points = new List<PointF>(path.Points);
             }
+            else if (obj is LaserBezier bez)
+            {
+                oldState.Points = new List<PointF>(bez.Points);
+            }
             
             _previousStates.Add(oldState);
 
@@ -53,10 +57,14 @@ namespace grbl_burn_em.Data.Commands
             {
                 newState.Points = new List<PointF>(newPoints);
             }
-            // For Paths, if no new points provided, keep old (move only)
+            // For Paths/Beziers, if no new points provided, keep old (move only)
             else if (obj is LaserPath pathMsg)
             {
                  newState.Points = new List<PointF>(pathMsg.Points);
+            }
+            else if (obj is LaserBezier bezMsg)
+            {
+                 newState.Points = new List<PointF>(bezMsg.Points);
             }
 
             _newStates.Add(newState);
@@ -83,6 +91,11 @@ namespace grbl_burn_em.Data.Commands
                 {
                     path.Points = new List<PointF>(state.Points);
                     path.UpdateBounds();
+                }
+                else if (state.Object is LaserBezier bez && state.Points != null)
+                {
+                    bez.Points = new List<PointF>(state.Points);
+                    bez.UpdateBounds();
                 }
             }
         }

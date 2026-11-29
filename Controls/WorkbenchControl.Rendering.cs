@@ -78,11 +78,7 @@ namespace grbl_burn_em.Controls
             // 1. Draw Composite/Scanned Images (Head Mounted Backlog)
             if (config.CameraIsMounted)
             {
-                 var frames = CameraManager.Instance.CapturedFrames;
-                 // Lock and Iterate
-                 // Using a Copy or Lock to avoid collection was modified?
-                 // CameraManager should manage the list thread-safe.
-                 var list = frames.ToList(); // Shallow copy of list
+                 var list = CameraManager.Instance.GetCapturedFramesSnapshot();
                  
                  if (list.Count > 0)
                  {
@@ -139,18 +135,36 @@ namespace grbl_burn_em.Controls
                  using var ia = new System.Drawing.Imaging.ImageAttributes();
                  ia.SetColorMatrix(cm);
                  
-                 // Dest Rect — the camera frame is flipped (image up = machine -Y),
-                 // so the frame's top row is drawn at the world's -Y side.
-                 float x = config.CameraOverlayX;
-                 float y = config.CameraOverlayY;
-                 float w = config.CameraOverlayWidth;
-                 float h = config.CameraOverlayHeight;
-                 
-                 PointF[] destPoints = {
-                     new PointF(x, y),         // frame top
-                     new PointF(x + w, y),     // UR
-                     new PointF(x, y + h)      // frame bottom (World +Y side)
-                 };
+                 PointF[] destPoints;
+                 if (OverlayIsRectified && OverlayImageSize.Width > 0 && OverlayImageSize.Height > 0)
+                 {
+                     // Rectified overlay: OverlayImagePosition = (minX, maxY), OverlayImageSize = (w, h).
+                     // Image row 0 maps to world top (maxY), image bottom row maps to maxY - h (minY).
+                     float x = OverlayImagePosition.X;
+                     float topY = OverlayImagePosition.Y;
+                     float w = OverlayImageSize.Width;
+                     float h = OverlayImageSize.Height;
+                     destPoints = new[]
+                     {
+                         new PointF(x, topY),
+                         new PointF(x + w, topY),
+                         new PointF(x, topY - h)
+                     };
+                 }
+                 else
+                 {
+                     // Manual / legacy mode: frame top row maps to world -Y side.
+                     float x = OverlayImageSize.Width > 0 ? OverlayImagePosition.X : config.CameraOverlayX;
+                     float y = OverlayImageSize.Width > 0 ? OverlayImagePosition.Y : config.CameraOverlayY;
+                     float w = OverlayImageSize.Width > 0 ? OverlayImageSize.Width : config.CameraOverlayWidth;
+                     float h = OverlayImageSize.Height > 0 ? OverlayImageSize.Height : config.CameraOverlayHeight;
+                     destPoints = new[]
+                     {
+                         new PointF(x, y),         // frame top
+                         new PointF(x + w, y),     // UR
+                         new PointF(x, y + h)      // frame bottom (World +Y side)
+                     };
+                 }
                  
                  try
                  {
@@ -169,7 +183,7 @@ namespace grbl_burn_em.Controls
 
         private void DrawGrid(Graphics g)
         {
-            var pen = new Pen(Color.LightGray, 1.0f / _zoom);
+            using var pen = new Pen(Color.LightGray, 1.0f / _zoom);
             
             int lines = 100;
             float step = GridStep; // 10.0 world units
@@ -183,7 +197,7 @@ namespace grbl_burn_em.Controls
 
         private void DrawOrigin(Graphics g)
         {
-            var pen = new Pen(Color.Red, 2.0f / _zoom);
+            using var pen = new Pen(Color.Red, 2.0f / _zoom);
             float len = 10.0f;
             g.DrawLine(pen, -len, 0, len, 0); // X axis
             g.DrawLine(pen, 0, -len, 0, len); // Y axis

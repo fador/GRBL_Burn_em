@@ -79,11 +79,15 @@ public class CameraServer
                     else
                     {
                         writer.Write((int)0);
+                        writer.Flush();
                     }
                 }
             }
         }
         catch
+        {
+        }
+        finally
         {
             client.Close();
         }

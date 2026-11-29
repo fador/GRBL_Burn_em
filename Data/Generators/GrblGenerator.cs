@@ -64,12 +64,13 @@ public class GrblGenerator : IGCodeGenerator
                 : (IEnumerable<LaserObject>)group.Children;
             foreach (var child in children)
             {
+                if (!child.IsEnabled) continue;
                 foreach (var line in GenerateObject(child, gPower, gSpeed)) yield return line;
             }
             yield break;
         }
 
-        float pwrPercent = inheritedPower ?? obj.Power ?? layer?.Power ?? 100f;
+        float pwrPercent = Math.Clamp(inheritedPower ?? obj.Power ?? layer?.Power ?? 100f, 0f, 100f);
         float speedVal = inheritedSpeed ?? obj.Speed ?? layer?.Speed ?? 1000f;
 
         // Force Fill for Images (they are always raster) works naturally
@@ -122,7 +123,7 @@ public class GrblGenerator : IGCodeGenerator
                              if (isStart) 
                              {
                                  subpathStart = p;
-                                 yield return "G1 S0"; 
+                                 yield return $"G1 {pwmCmd}0"; 
                                  yield return FormattableString.Invariant($"G0 X{p.X:F3} Y{p.Y:F3}");
                                  yield return FormattableString.Invariant($"G1 F{fVal:F0}"); 
                              }
@@ -145,7 +146,7 @@ public class GrblGenerator : IGCodeGenerator
                          }
                     }
                 }
-                yield return "G1 S0";
+                yield return $"G1 {pwmCmd}0";
                 yield break;
             }
             else if (obj is LaserCircle circle)
@@ -170,7 +171,7 @@ public class GrblGenerator : IGCodeGenerator
                      
                      if (points.Length > 0)
                      {
-                        yield return "G1 S0";
+                        yield return $"G1 {pwmCmd}0";
                         yield return FormattableString.Invariant($"G0 X{points[0].X:F3} Y{points[0].Y:F3}");
                         yield return FormattableString.Invariant($"G1 F{fVal:F0}"); // G1 to apply speed? Start Logic.
                         // Actually Start usually means move to start.
@@ -185,7 +186,7 @@ public class GrblGenerator : IGCodeGenerator
                         yield return FormattableString.Invariant($"G1 X{points[0].X:F3} Y{points[0].Y:F3} {pwmCmd}{sVal:F0}");
                      }
                  }
-                 yield return "G1 S0";
+                 yield return $"G1 {pwmCmd}0";
                  yield break;
             }
             else if (obj is LaserRectangle rect)
@@ -213,7 +214,7 @@ public class GrblGenerator : IGCodeGenerator
                      PointF[] points = path.PathPoints;
                      if (points.Length > 0)
                      {
-                        yield return "G1 S0";
+                        yield return $"G1 {pwmCmd}0";
                         yield return FormattableString.Invariant($"G0 X{points[0].X:F3} Y{points[0].Y:F3}");
                         yield return FormattableString.Invariant($"G1 F{fVal:F0}"); 
                         
@@ -225,7 +226,7 @@ public class GrblGenerator : IGCodeGenerator
                         yield return FormattableString.Invariant($"G1 X{points[0].X:F3} Y{points[0].Y:F3} {pwmCmd}{sVal:F0}");
                      }
                  }
-                 yield return "G1 S0";
+                 yield return $"G1 {pwmCmd}0";
                  yield break;
             }
             else if (obj is LaserPath path)
@@ -247,6 +248,7 @@ public class GrblGenerator : IGCodeGenerator
 
                 // Move to start
                 var start = finalPoints[0];
+                yield return $"G1 {pwmCmd}0";
                 yield return FormattableString.Invariant($"G0 X{start.X:F3} Y{start.Y:F3}");
                 yield return FormattableString.Invariant($"G1 F{fVal:F0}"); 
 
@@ -255,7 +257,7 @@ public class GrblGenerator : IGCodeGenerator
                     var p = finalPoints[i];
                     yield return FormattableString.Invariant($"G1 X{p.X:F3} Y{p.Y:F3} {pwmCmd}{sVal:F0}");
                 }
-                yield return "G1 S0"; 
+                yield return $"G1 {pwmCmd}0"; 
                 yield break;
             }
             else if (obj is LaserBezier bezier)
@@ -293,6 +295,7 @@ public class GrblGenerator : IGCodeGenerator
                          var points = gPath.PathPoints;
                          var p0 = points[0];
                          
+                         yield return $"G1 {pwmCmd}0";
                          yield return FormattableString.Invariant($"G0 X{p0.X:F3} Y{p0.Y:F3}");
                          yield return FormattableString.Invariant($"G1 F{fVal:F0}");
                          
@@ -303,7 +306,7 @@ public class GrblGenerator : IGCodeGenerator
                          }
                     }
                 }
-                yield return "G1 S0";
+                yield return $"G1 {pwmCmd}0";
                 yield break;
             }
         }
@@ -413,9 +416,11 @@ public class GrblGenerator : IGCodeGenerator
         if (bitmapToRasterize != null)
         {
             float interval = AppConfiguration.Instance.RasterLineInterval;
+            if (interval <= 0) interval = 0.1f;
             float minSeg = AppConfiguration.Instance.MinRasterSegmentLength;
             bool bicubic = AppConfiguration.Instance.EnableBicubicResampling;
             bool dither = AppConfiguration.Instance.Enable1BitDithering;
+            float travelSpeed = AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed;
 
             // Temp image wrapper
             var tempImg = new LaserImage
@@ -427,7 +432,7 @@ public class GrblGenerator : IGCodeGenerator
                 Speed = speedVal
             };
 
-            foreach (var line in Rasterizer.Rasterize(tempImg, sVal, fVal, interval, minSeg, bicubic, dither, pwmCmd))
+            foreach (var line in Rasterizer.Rasterize(tempImg, sVal, fVal, interval, minSeg, bicubic, dither, pwmCmd, travelSpeed))
             {
                 yield return line;
             }
@@ -499,8 +504,8 @@ public class GrblGenerator : IGCodeGenerator
 
             if (hasPath)
             {
-                // Apply Object Rotation if needed
-                if (obj.Rotation != 0)
+                // Apply Object Rotation if needed (LaserText.GetPath() already applies Rotation)
+                if (obj.Rotation != 0 && !(obj is LaserText))
                 {
                     float cx = obj.Position.X + obj.Size.Width / 2f;
                     float cy = obj.Position.Y + obj.Size.Height / 2f;
@@ -551,19 +556,23 @@ public class GrblGenerator : IGCodeGenerator
         string pwmCmd = AppConfiguration.Instance.ActiveProfile.PwmCommand;
         if (string.IsNullOrWhiteSpace(pwmCmd)) pwmCmd = "S";
         string toolOnZero = $"{toolOn} {pwmCmd}0";
+        float travelSpeed = AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed;
 
         yield return "G21";
         yield return "G90";
+        yield return FormattableString.Invariant($"G0 F{travelSpeed:F0}");
         yield return toolOnZero; 
 
         yield return FormattableString.Invariant($"G0 X{minX:F3} Y{minY:F3}");
         
-        float sVal = power * 10f; 
+        float sVal = Math.Clamp(power, 0f, 100f) * 10f; 
         yield return FormattableString.Invariant($"G1 F{speed:F0}");
         yield return FormattableString.Invariant($"G1 X{maxX:F3} Y{minY:F3} {pwmCmd}{sVal:F0}");
         yield return FormattableString.Invariant($"G1 X{maxX:F3} Y{maxY:F3} {pwmCmd}{sVal:F0}");
         yield return FormattableString.Invariant($"G1 X{minX:F3} Y{maxY:F3} {pwmCmd}{sVal:F0}");
+        yield return FormattableString.Invariant($"G1 X{minX:F3} Y{minY:F3} {pwmCmd}{sVal:F0}");
         yield return toolOff;
+        yield return FormattableString.Invariant($"G0 F{travelSpeed:F0}");
         yield return "G0 X0 Y0";
     }
 
@@ -577,12 +586,14 @@ public class GrblGenerator : IGCodeGenerator
         string pwmCmd = AppConfiguration.Instance.ActiveProfile.PwmCommand;
         if (string.IsNullOrWhiteSpace(pwmCmd)) pwmCmd = "S";
         string toolOnZero = $"{toolOn} {pwmCmd}0";
+        float travelSpeed = AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed;
 
         yield return "G21";
         yield return "G90";
+        yield return FormattableString.Invariant($"G0 F{travelSpeed:F0}");
         yield return toolOnZero; 
 
-        float sVal = power * 10f; 
+        float sVal = Math.Clamp(power, 0f, 100f) * 10f; 
 
         foreach (var obj in enabled)
         {
@@ -600,6 +611,7 @@ public class GrblGenerator : IGCodeGenerator
         }
 
         yield return toolOff;
+        yield return FormattableString.Invariant($"G0 F{travelSpeed:F0}");
         yield return "G0 X0 Y0";
     }
 
@@ -613,12 +625,14 @@ public class GrblGenerator : IGCodeGenerator
         string pwmCmd = AppConfiguration.Instance.ActiveProfile.PwmCommand;
         if (string.IsNullOrWhiteSpace(pwmCmd)) pwmCmd = "S";
         string toolOnZero = $"{toolOn} {pwmCmd}0";
+        float travelSpeed = AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed;
 
         yield return "G21";
         yield return "G90";
+        yield return FormattableString.Invariant($"G0 F{travelSpeed:F0}");
         yield return toolOnZero; 
 
-        float sVal = power * 10f; 
+        float sVal = Math.Clamp(power, 0f, 100f) * 10f; 
         float size = 5.0f; // 10mm total width
 
         foreach (var obj in enabled)

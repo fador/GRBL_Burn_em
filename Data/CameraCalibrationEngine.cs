@@ -106,8 +106,8 @@ public class CameraCalibrationEngine
         using var allIds = new VectorOfVectorOfInt();
         allIds.Push(charucoIds);
 
-        var rvecs = new VectorOfMat();
-        var tvecs = new VectorOfMat();
+        using var rvecs = new VectorOfMat();
+        using var tvecs = new VectorOfMat();
 
         var flags = CalibType.UseIntrinsicGuess | CalibType.FixAspectRatio
                   | CalibType.FixPrincipalPoint | CalibType.ZeroTangentDist
@@ -157,8 +157,8 @@ public class CameraCalibrationEngine
         using var dict = BoardConfig.GetDictionary();
         var param = DetectorParameters.GetDefault();
 
-        var allCharucoCorners = new VectorOfVectorOfPointF();
-        var allCharucoIds = new VectorOfVectorOfInt();
+        using var allCharucoCorners = new VectorOfVectorOfPointF();
+        using var allCharucoIds = new VectorOfVectorOfInt();
         int validCount = 0;
 
         foreach (var image in images)
@@ -200,8 +200,8 @@ public class CameraCalibrationEngine
             0, 0, 1
         }, 3, 3);
         using var distCoeffs = MatFromArray(new double[5], 5, 1);
-        var rvecs = new VectorOfMat();
-        var tvecs = new VectorOfMat();
+        using var rvecs = new VectorOfMat();
+        using var tvecs = new VectorOfMat();
 
         double rmse = ArucoInvoke.CalibrateCameraCharuco(
             allCharucoCorners, allCharucoIds, board, imgSize,
@@ -231,7 +231,7 @@ public class CameraCalibrationEngine
     {
         if (!intrinsics.IsValid || image.IsEmpty) return null;
 
-        var detection = DetectBoard(image);
+        using var detection = DetectBoard(image);
         if (!detection.Detected) return null;
 
         int cornerCount = detection.CharucoIds!.Size;
@@ -420,9 +420,18 @@ public class CameraCalibrationEngine
                 for (int x = 0; x < w; x++)
                 {
                     int soff = x * srcChannels;
-                    byte b = Marshal.ReadByte(sp + soff);
-                    byte g = Marshal.ReadByte(sp + soff + 1);
-                    byte r = Marshal.ReadByte(sp + soff + 2);
+                    byte b, g, r;
+                    if (srcChannels >= 3)
+                    {
+                        b = Marshal.ReadByte(sp + soff);
+                        g = Marshal.ReadByte(sp + soff + 1);
+                        r = Marshal.ReadByte(sp + soff + 2);
+                    }
+                    else
+                    {
+                        byte gray = Marshal.ReadByte(sp + soff);
+                        b = g = r = gray;
+                    }
 
                     float ax = Math.Min(1f, Math.Min(x, w - 1 - x) / featherX);
                     float alpha = Math.Min(ax, ay);
@@ -836,12 +845,24 @@ public class CameraCalibrationEngine
     [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory", SetLastError = false)]
     private static extern void CopyMemory(IntPtr dest, IntPtr src, uint count);
 
-    public class DetectionResult
+    public class DetectionResult : IDisposable
     {
         public bool Detected { get; set; }
         public VectorOfPointF? CharucoCorners { get; set; }
         public VectorOfInt? CharucoIds { get; set; }
         public VectorOfVectorOfPointF? MarkerCorners { get; set; }
         public VectorOfInt? MarkerIds { get; set; }
+
+        public void Dispose()
+        {
+            CharucoCorners?.Dispose();
+            CharucoIds?.Dispose();
+            MarkerCorners?.Dispose();
+            MarkerIds?.Dispose();
+            CharucoCorners = null;
+            CharucoIds = null;
+            MarkerCorners = null;
+            MarkerIds = null;
+        }
     }
 }

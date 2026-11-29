@@ -73,18 +73,16 @@ public partial class MainForm
         // Status Update
         SerialInterface.Instance.ConnectionStatusChanged += (connected) => 
         {
-            if (btnConnect.IsDisposed) return;
-            btnConnect.Invoke(() => 
+            if (btnConnect.IsDisposed || btnConnect.Disposing || !btnConnect.IsHandleCreated) return;
+            btnConnect.BeginInvoke(() => 
             {
+                if (btnConnect.IsDisposed) return;
                 if (connected)
                 {
                     btnConnect.Text = "Disconnect";
                     btnConnect.BackColor = Color.Salmon;
                     _lblStatusConnection.Text = "Connected";
                     _lblStatusConnection.ForeColor = Color.Green;
-                    
-                    // Request Settings to update Work Area
-                    SerialInterface.Instance.Write("$$");
                 }
                 else
                 {
@@ -108,7 +106,8 @@ public partial class MainForm
                      {
                          AppConfiguration.Instance.ActiveProfile.WorkAreaWidth = xMax;
                          AppConfiguration.Instance.Save();
-                         _workbench.Invalidate();
+                         if (_workbench != null && !_workbench.IsDisposed && _workbench.IsHandleCreated)
+                             _workbench.BeginInvoke(() => _workbench.Invalidate());
                      }
                  }
              }
@@ -120,7 +119,8 @@ public partial class MainForm
                      {
                          AppConfiguration.Instance.ActiveProfile.WorkAreaHeight = yMax;
                          AppConfiguration.Instance.Save();
-                         _workbench.Invalidate();
+                         if (_workbench != null && !_workbench.IsDisposed && _workbench.IsHandleCreated)
+                             _workbench.BeginInvoke(() => _workbench.Invalidate());
                      }
                  }
              }
@@ -128,9 +128,10 @@ public partial class MainForm
 
         SerialInterface.Instance.StatusReceived += (state, pos) => 
         {
-            if (_statusStrip.IsDisposed) return;
+            if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
             _statusStrip.BeginInvoke(() => 
             {
+                if (_statusStrip.IsDisposed) return;
                 _lblStatusState.Text = $"State: {state}";
                 _lblStatusPos.Text = $"Pos: {pos.X:F3}, {pos.Y:F3}";
                 
@@ -144,16 +145,17 @@ public partial class MainForm
         {
             _workbench.MousePositionChanged += (pos) => 
             {
-                 if (this.IsDisposed) return;
-                 this.Invoke(() => _lblMousePos.Text = $"Mouse: {pos.X:F2}, {pos.Y:F2}");
+                 if (this.IsDisposed || this.Disposing || !this.IsHandleCreated) return;
+                 this.BeginInvoke(() => { if (!this.IsDisposed) _lblMousePos.Text = $"Mouse: {pos.X:F2}, {pos.Y:F2}"; });
             };
         }
         
         _jobRunner.ProgressChanged += (curr, total) => 
         {
-             if (_statusStrip.IsDisposed) return;
+             if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
              _statusStrip.BeginInvoke(() => 
              {
+                 if (_statusStrip.IsDisposed) return;
                  _progressBar.Visible = true;
                  _progressBar.Maximum = total;
                  _progressBar.Value = Math.Min(curr, total);
@@ -162,9 +164,10 @@ public partial class MainForm
         
         _jobRunner.JobCompleted += () => 
         {
-             if (_statusStrip.IsDisposed) return;
-             _statusStrip.Invoke(() => 
+             if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
+             _statusStrip.BeginInvoke(() => 
              {
+                 if (_statusStrip.IsDisposed) return;
                  _progressBar.Visible = false;
                  MessageBox.Show("Job Completed!", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
              });
@@ -172,9 +175,10 @@ public partial class MainForm
 
         _jobRunner.JobFailed += (msg) => 
         {
-             if (_statusStrip.IsDisposed) return;
-             _statusStrip.Invoke(() => 
+             if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
+             _statusStrip.BeginInvoke(() => 
              {
+                 if (_statusStrip.IsDisposed) return;
                  _progressBar.Visible = false;
                  MessageBox.Show($"Job failed: {msg}", "Job Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
              });
@@ -182,9 +186,10 @@ public partial class MainForm
 
         _jobRunner.JobStopped += () => 
         {
-             if (_statusStrip.IsDisposed) return;
-             _statusStrip.Invoke(() => 
+             if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
+             _statusStrip.BeginInvoke(() => 
              {
+                 if (_statusStrip.IsDisposed) return;
                  _progressBar.Visible = false;
              });
         };
@@ -198,8 +203,8 @@ public partial class MainForm
                 return;
             }
             
-            // Generate GCode
-            var generator = new GrblGenerator();
+            // Generate GCode using active profile generator
+            var generator = GetActiveGenerator();
             var objects = ProjectState.Instance.Objects.ToList();
             
             if (!CheckSafetyBounds(objects)) return;
@@ -246,8 +251,6 @@ public partial class MainForm
         flow.Controls.Add(btnStop);
         
         flow.Controls.Add(new Label { Text = "--------", AutoSize = true });
-        
-        _controlPanel.Controls.Add(flow);
 
         // Snapping Toggle
         var chkSnap = new CheckBox { Text = "Snap to Grid", AutoSize = true };
@@ -274,6 +277,11 @@ public partial class MainForm
         
         btnFrame.Click += (s, e) => 
         {
+            if (!SerialInterface.Instance.IsConnected)
+            {
+                MessageBox.Show("Not connected.", "Error");
+                return;
+            }
             AppConfiguration.Instance.FramingPower = (float)numFramePower.Value;
             AppConfiguration.Instance.FramingSpeed = (float)numFrameSpeed.Value;
             AppConfiguration.Instance.Save();
@@ -290,6 +298,11 @@ public partial class MainForm
         
         btnOutline.Click += (s, e) => 
         {
+             if (!SerialInterface.Instance.IsConnected)
+             {
+                 MessageBox.Show("Not connected.", "Error");
+                 return;
+             }
              AppConfiguration.Instance.FramingPower = (float)numFramePower.Value;
              AppConfiguration.Instance.FramingSpeed = (float)numFrameSpeed.Value;
              AppConfiguration.Instance.Save();
@@ -305,6 +318,11 @@ public partial class MainForm
 
         btnMark.Click += (s, e) => 
         {
+             if (!SerialInterface.Instance.IsConnected)
+             {
+                 MessageBox.Show("Not connected.", "Error");
+                 return;
+             }
              AppConfiguration.Instance.FramingPower = (float)numFramePower.Value;
              AppConfiguration.Instance.FramingSpeed = (float)numFrameSpeed.Value;
              AppConfiguration.Instance.Save();

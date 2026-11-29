@@ -96,12 +96,17 @@ public partial class MainForm : Form
             }
         }
         SerialInterface.Instance.Disconnect();
+        try { CameraManager.Instance.StopCamera(); } catch { }
+        _logTimer?.Stop();
+        _logTimer?.Dispose();
+        _toolTip?.Dispose();
 
         try
         {
              // Save View Settings
              AppConfiguration.Instance.LastPanX = _workbench.PanOffset.X;
              AppConfiguration.Instance.LastPanY = _workbench.PanOffset.Y;
+             AppConfiguration.Instance.LastZoom = _workbench.Zoom;
              
              // Save Window State
              if (WindowState == FormWindowState.Normal)

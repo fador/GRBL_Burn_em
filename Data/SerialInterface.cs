@@ -35,7 +35,8 @@ public class SerialInterface
     /// turned off during feed hold. Used for the pause laser-safety warning.
     /// </summary>
     public bool LaserModeEnabled { get; private set; }
-    
+
+    private readonly object _rxLock = new object();
     private StringBuilder _rxBuffer = new StringBuilder();
     public event Action<int, int>? BufferLimitsReceived;
 
@@ -88,7 +89,7 @@ public class SerialInterface
             if(_serialPort == null) _serialPort = new SerialPortStream();
             _serialPort.PortName = portName;
             _serialPort.BaudRate = baudRate;
-            _serialPort.WriteTimeout = 10; // Prevent UI freeze on blocked write
+            _serialPort.WriteTimeout = 1000;
             _serialPort.DataReceived += _serialPort_DataReceived;
             _serialPort.Open();
             _serialPort.DiscardInBuffer(); // Clear any existing data
@@ -101,11 +102,12 @@ public class SerialInterface
             // Start Polling 
             StartPolling();
             
-             // Initialize Grbl - Soft reset
-            Write("\u0018\n"); // Ctrl-X (Soft Reset)
+            // Initialize Grbl - Soft reset (real-time byte, no newline)
+            Write("\u0018"); // Ctrl-X (Soft Reset)
             Thread.Sleep(100);
             Write("$X\n"); // Unlock
-            Write("?\n"); // Status report
+            Write("$$\n"); // Query settings ($32 laser mode, $130/$131 bed limits)
+            Write("?"); // Status report (real-time byte, no newline)
         }
         catch (Exception ex)
         {
@@ -132,11 +134,12 @@ public class SerialInterface
             // Start Read Loop
             Task.Run(TcpReadLoop);
             
-              // Initialize Grbl
-            Write("\u0018\n");
+            // Initialize Grbl
+            Write("\u0018");
             Thread.Sleep(100);
             Write("$X\n");
-            Write("?\n");
+            Write("$$\n");
+            Write("?");
         }
         catch (Exception ex)
         {
@@ -166,6 +169,19 @@ public class SerialInterface
 
     public void Disconnect()
     {
+        StopPolling();
+
+        // Best-effort safety stop before closing an active connection
+        if (IsConnected)
+        {
+            try
+            {
+                Write("M5\n");
+                Write("\u0018");
+            }
+            catch { }
+        }
+
         if (_serialPort != null)
         {
             try
@@ -188,6 +204,12 @@ public class SerialInterface
                 _netStream = null;
             } catch {}
         }
+
+        LaserModeEnabled = false;
+        lock (_rxLock)
+        {
+            _rxBuffer.Clear();
+        }
         ConnectionStatusChanged?.Invoke(false);
     }
 
@@ -209,7 +231,7 @@ public class SerialInterface
     {
         if (IsConnected)
         {
-            Write("?\n");
+            Write("?");
         }
     }
 
@@ -232,7 +254,7 @@ public class SerialInterface
                      _netStream.Flush();
                  }
              }
-             if(data.Trim() != "?") LineSent?.Invoke(data.Trim());
+             if(data.Trim() != "?" && data != "\u0018") LineSent?.Invoke(data.Trim());
              return true;
             }
             catch (TimeoutException)
@@ -267,34 +289,41 @@ public class SerialInterface
          {
              DataReceived?.Invoke(data);
 
-             // Process Lines
-             foreach(char c in data)
+             List<string> completedLines = new List<string>();
+             lock (_rxLock)
              {
-                 if (c == '\n' || c == '\r')
+                 foreach(char c in data)
                  {
-                     if (_rxBuffer.Length > 0)
+                     if (c == '\n' || c == '\r')
                      {
-                         string line = _rxBuffer.ToString().Trim();
-                         _rxBuffer.Clear();
-                         if (string.IsNullOrEmpty(line)) continue;
-                         
-                         if (line.StartsWith("<"))
+                         if (_rxBuffer.Length > 0)
                          {
-                             ParseStatus(line);
-                         } 
-                         else 
-                         {
-                            if (line.StartsWith("$32="))
-                            {
-                                LaserModeEnabled = line.Length > 4 && line[4] == '1';
-                            }
-                            LineReceived?.Invoke(line);
+                             string line = _rxBuffer.ToString().Trim();
+                             _rxBuffer.Clear();
+                             if (!string.IsNullOrEmpty(line))
+                                 completedLines.Add(line);
                          }
                      }
+                     else
+                     {
+                         _rxBuffer.Append(c);
+                     }
                  }
-                 else
+             }
+
+             foreach (string line in completedLines)
+             {
+                 if (line.StartsWith("<"))
                  {
-                     _rxBuffer.Append(c);
+                     ParseStatus(line);
+                 } 
+                 else 
+                 {
+                    if (line.StartsWith("$32="))
+                    {
+                        LaserModeEnabled = line.Length > 4 && line[4] == '1';
+                    }
+                    LineReceived?.Invoke(line);
                  }
              }
          }
@@ -302,7 +331,23 @@ public class SerialInterface
 
     public string[] GetAvailablePorts()
     {
-         var ports = _serialPort?.GetPortNames() ?? Array.Empty<string>();
+         string[] ports;
+         try
+         {
+             if (_serialPort != null)
+             {
+                 ports = _serialPort.GetPortNames();
+             }
+             else
+             {
+                 using var sp = new SerialPortStream();
+                 ports = sp.GetPortNames();
+             }
+         }
+         catch
+         {
+             ports = Array.Empty<string>();
+         }
          var list = new List<string>(ports);
          list.Add("TCP:127.0.0.1:2345"); // Emulator Option
          return list.ToArray();
@@ -312,13 +357,8 @@ public class SerialInterface
     {
         if (!IsConnected) return;
 
-        // Ensure Relative Mode or use Incremental Move
-        // Safer to use G91 for the move then G90 back, or just assume user knows.
-        // We will send "$J=G91 X.. Y.." for jogging which is safer as it doesn't change modal state?
-        // Or "G91 G0 X.. Y.. \n G90"
-        
         // Using G0
-        string cmd = $"G91 G0 X{dx:F3} Y{dy:F3}\nG90\n";
+        string cmd = FormattableString.Invariant($"G91 G0 X{dx:F3} Y{dy:F3}\nG90\n");
         Write(cmd);
         
         // Wait for Idle

@@ -52,7 +52,26 @@ namespace grbl_burn_em.Data
         public int LastFrameHeight { get; private set; }
         
         private volatile bool _isRunning = false;
-        public bool IsRunning => _isRunning && _mediaCapture != null;
+        private volatile bool _isEmulatorCamera = false;
+        private CancellationTokenSource? _emulatorCts;
+        public bool IsRunning => _isRunning && (_mediaCapture != null || _isEmulatorCamera);
+
+        public List<CapturedFrame> GetCapturedFramesSnapshot()
+        {
+            lock (_framesLock)
+            {
+                return CapturedFrames.ToList();
+            }
+        }
+
+        public void ClearCapturedFrames()
+        {
+            lock (_framesLock)
+            {
+                foreach (var f in CapturedFrames) f.Image?.Dispose();
+                CapturedFrames.Clear();
+            }
+        }
 
         public CameraManager()
         {
@@ -86,19 +105,19 @@ namespace grbl_burn_em.Data
 
         public void StartCamera(int deviceIndex)
         {
-             StartCameraAsync(deviceIndex).Wait();
+             Task.Run(() => StartCameraAsync(deviceIndex)).GetAwaiter().GetResult();
         }
 
         public async Task StartCameraAsync(int deviceIndex)
         {
-            if (_isRunning) await StopCameraAsync();
+            if (_isRunning) await StopCameraAsync().ConfigureAwait(false);
 
             if (_deviceInfos == null) return;
             
             // Check if Network Camera (Index out of range of _deviceInfos)
             if (deviceIndex == _deviceInfos.Count)
             {
-                 await ConnectToEmulatorAsync("127.0.0.1", 2346);
+                 StartEmulatorCamera("127.0.0.1", 2346);
                  return;
             }
             
@@ -151,54 +170,89 @@ namespace grbl_burn_em.Data
             }
         }
 
-        private async Task ConnectToEmulatorAsync(string host, int port)
+        private void StartEmulatorCamera(string host, int port)
         {
-             _isRunning = true;
-             await Task.Run(async () => 
-             {
-                 while (_isRunning)
-                 {
-                     try
-                     {
-                         using (var client = new TcpClient())
-                         {
-                             await client.ConnectAsync(host, port);
-                             using (var stream = client.GetStream())
-                             using (var writer = new BinaryWriter(stream))
-                             using (var reader = new BinaryReader(stream))
-                             {
-                                 while(_isRunning && client.Connected)
-                                 {
-                                     // Request Frame
-                                     writer.Write((byte)'S');
-                                     writer.Flush();
-                                     
-                                     // Read Length
-                                     int len = reader.ReadInt32();
-                                     if (len > 0)
-                                     {
-                                         byte[] data = reader.ReadBytes(len);
-                                         using (var ms = new MemoryStream(data))
-                                         {
-                                              Bitmap bmp = new Bitmap(ms);
-                                              LastFrameWidth = bmp.Width;
-                                              LastFrameHeight = bmp.Height;
-                                              FrameReceived?.Invoke(bmp);
-                                         }
-                                     }
-                                     
-                                     await Task.Delay(33); // ~30 FPS
-                                 }
-                             }
-                         }
-                     }
-                     catch (Exception ex)
-                     {
-                         System.Diagnostics.Debug.WriteLine($"NetCam Error: {ex.Message}");
-                         await Task.Delay(1000); // Retry delay
-                     }
-                 }
-             });
+            _isEmulatorCamera = true;
+            _isRunning = true;
+            _emulatorCts?.Cancel();
+            _emulatorCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _emulatorCts = cts;
+            _ = Task.Run(() => RunEmulatorLoopAsync(host, port, cts.Token), cts.Token);
+        }
+
+        private async Task RunEmulatorLoopAsync(string host, int port, CancellationToken token)
+        {
+            while (_isRunning && !token.IsCancellationRequested)
+            {
+                try
+                {
+                    using var client = new TcpClient();
+                    await client.ConnectAsync(host, port, token).ConfigureAwait(false);
+                    using var stream = client.GetStream();
+                    using var writer = new BinaryWriter(stream);
+                    using var reader = new BinaryReader(stream);
+
+                    while (_isRunning && !token.IsCancellationRequested && client.Connected)
+                    {
+                        writer.Write((byte)'S');
+                        writer.Flush();
+
+                        int len = reader.ReadInt32();
+                        if (len > 0)
+                        {
+                            byte[] data = reader.ReadBytes(len);
+                            Bitmap bmp;
+                            using (var ms = new MemoryStream(data))
+                            using (var temp = new Bitmap(ms))
+                            {
+                                // Clone out of MemoryStream so GDI+ never holds a reference to closed ms.
+                                bmp = new Bitmap(temp);
+                            }
+                            LastFrameWidth = bmp.Width;
+                            LastFrameHeight = bmp.Height;
+                            DispatchFrame(bmp);
+                        }
+
+                        await Task.Delay(33, token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"NetCam Error: {ex.Message}");
+                    try { await Task.Delay(1000, token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }
+        }
+
+        private void DispatchFrame(Bitmap sourceBmp)
+        {
+            var handler = FrameReceived;
+            if (handler == null)
+            {
+                sourceBmp.Dispose();
+                return;
+            }
+
+            var delegates = handler.GetInvocationList();
+            for (int i = 0; i < delegates.Length; i++)
+            {
+                var sub = (Action<Bitmap>)delegates[i];
+                var copy = (i == delegates.Length - 1) ? sourceBmp : new Bitmap(sourceBmp);
+                try
+                {
+                    sub(copy);
+                }
+                catch
+                {
+                    copy.Dispose();
+                }
+            }
         }
         
         private void OnFrameArrived(MediaFrameReader sender, MediaFrameArrivedEventArgs args)
@@ -219,10 +273,7 @@ namespace grbl_burn_em.Data
                      {
                       LastFrameWidth = bmp.Width;
                       LastFrameHeight = bmp.Height;
-                      if (FrameReceived != null)
-                      {
-                           FrameReceived.Invoke(bmp);
-                      }
+                      DispatchFrame(bmp);
                      }
                  }
             }
@@ -322,11 +373,15 @@ namespace grbl_burn_em.Data
         public async Task StopCameraAsync()
         {
             _isRunning = false;
+            _isEmulatorCamera = false;
+            _emulatorCts?.Cancel();
+            _emulatorCts?.Dispose();
+            _emulatorCts = null;
             
             if (_frameReader != null)
             {
                 _frameReader.FrameArrived -= OnFrameArrived;
-                await _frameReader.StopAsync(); // Await outside lock
+                await _frameReader.StopAsync().AsTask().ConfigureAwait(false); // Await outside lock
                 _frameReader.Dispose();
                 _frameReader = null;
             }
@@ -342,8 +397,8 @@ namespace grbl_burn_em.Data
 
         public void StopCamera()
         {
-             // Sync wrapper
-             StopCameraAsync().Wait();
+             // Sync wrapper safe from UI thread
+             Task.Run(() => StopCameraAsync()).GetAwaiter().GetResult();
         }
         
 
@@ -393,7 +448,10 @@ namespace grbl_burn_em.Data
                  Bitmap frame = UndistortFrame(img);
                  // Feather the edges (and mask the undistortion margins) so that
                  // overlapping scan frames blend together without hard seams.
-                 Bitmap scanFrame = CameraCalibrationEngine.CreateScanFrame(frame, CalibrationStore.Intrinsics);
+                 var scaledIntrinsics = (CalibrationStore.Intrinsics != null && CalibrationStore.Intrinsics.IsValid)
+                     ? CameraCalibrationEngine.ScaleIntrinsics(CalibrationStore.Intrinsics, frame.Width, frame.Height)
+                     : null;
+                 Bitmap scanFrame = CameraCalibrationEngine.CreateScanFrame(frame, scaledIntrinsics);
                  frame.Dispose();
                  lock(_framesLock)
                  {
@@ -427,7 +485,7 @@ namespace grbl_burn_em.Data
 
         public void Dispose()
         {
-            StopCameraAsync().Wait();
+            StopCamera();
         }
     }
 }

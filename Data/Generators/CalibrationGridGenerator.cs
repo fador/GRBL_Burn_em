@@ -86,7 +86,7 @@ public class CalibrationGridGenerator
                     {
                          Position = new PointF(currentX, currentY),
                          Size = new SizeF(CellSize, CellSize),
-                         Power = 0, // High speed, low power? or just default cut?
+                         Power = null, // Inherit layer settings for cutout
                          Speed = null, // Inherit
                          Mode = LayerMode.Cut,
                          Name = "Grid Outline"

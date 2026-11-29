@@ -63,12 +63,21 @@ public partial class MainForm
             btn.Click += (s, e) => 
             {
                 ToolManager.Instance.SetTool((ToolType)btn.Tag);
-                // Visual feedback (simple)
-                foreach(Control c in _toolsPanel.Controls) c.BackColor = Color.FromName("Control");
-                btn.BackColor = Color.LightBlue;
             };
 
             _toolsPanel.Controls.Add(btn);
         }
+
+        EventHandler<ToolType> onToolChanged = (s, tool) =>
+        {
+            if (_toolsPanel.IsDisposed) return;
+            foreach (Control c in _toolsPanel.Controls)
+            {
+                c.BackColor = (c.Tag is ToolType t && t == tool) ? Color.LightBlue : Color.FromName("Control");
+            }
+        };
+        ToolManager.Instance.ToolChanged += onToolChanged;
+        _toolsPanel.Disposed += (s, e) => ToolManager.Instance.ToolChanged -= onToolChanged;
+        onToolChanged(this, ToolManager.Instance.CurrentTool);
     }
 }

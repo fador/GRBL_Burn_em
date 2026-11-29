@@ -78,6 +78,7 @@ public class ResizeCommand : ICommand
             if (obj is LaserPath path && state.Points != null)
             {
                 path.Points = new List<PointF>(state.Points);
+                path.UpdateBounds();
             } else if (obj is LaserBezier bez && state.Points != null)
             {
                  bez.Points = new List<PointF>(state.Points);

@@ -76,13 +76,14 @@ public class MarlinGenerator : IGCodeGenerator
                 : (IEnumerable<LaserObject>)group.Children;
             foreach (var child in children)
             {
+                if (!child.IsEnabled) continue;
                 foreach (var line in GenerateObject(child, gPower, gSpeed, toolOn, toolOff, usePwm, pwmCmd)) yield return line;
             }
             yield break;
         }
 
 
-        float pwrPercent = inheritedPower ?? obj.Power ?? layer?.Power ?? 100f;
+        float pwrPercent = Math.Clamp(inheritedPower ?? obj.Power ?? layer?.Power ?? 100f, 0f, 100f);
         float speedVal = inheritedSpeed ?? obj.Speed ?? layer?.Speed ?? 1000f;
 
         // If usePwm is true, S-value is scaled 0-255 or 0-1000? 
@@ -100,8 +101,8 @@ public class MarlinGenerator : IGCodeGenerator
             // Vector Generation Logic
             using (var path = new GraphicsPath())
             {
-                // We reuse the logic to get a flattened path from the object
-                AddObjectToPath(path, obj);
+                // We reuse the logic to get a flattened path from the object without closing open paths
+                AddObjectToPath(path, obj, closeOpenPaths: false);
 
                 path.Flatten(null, 0.05f); // Precision
 
@@ -241,7 +242,7 @@ public class MarlinGenerator : IGCodeGenerator
                 // Vector Fill
                 using (var path = new GraphicsPath())
                 {
-                    AddObjectToPath(path, obj);
+                    AddObjectToPath(path, obj, closeOpenPaths: true);
                     if (path.PointCount > 0)
                     {
                         var exactBounds = path.GetBounds();
@@ -278,9 +279,11 @@ public class MarlinGenerator : IGCodeGenerator
             if (bitmapToRasterize != null)
             {
                 float interval = AppConfiguration.Instance.RasterLineInterval;
+                if (interval <= 0) interval = 0.1f;
                 float minSeg = AppConfiguration.Instance.MinRasterSegmentLength;
                 bool bicubic = AppConfiguration.Instance.EnableBicubicResampling;
                 bool dither = AppConfiguration.Instance.Enable1BitDithering;
+                float travelSpeed = AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed;
 
                 var tempImg = new LaserImage
                 {
@@ -293,10 +296,19 @@ public class MarlinGenerator : IGCodeGenerator
                 
                 if (usePwm == true)
                 {
-                     foreach(var line in toolOn.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-                        yield return line;
+                     // Arm laser at 0 power before initial rapid travel to avoid firing at full power
+                     var onLines = toolOn.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                     if (onLines.Length == 1 && !onLines[0].Contains(pwmCmd, StringComparison.OrdinalIgnoreCase))
+                     {
+                         yield return $"{onLines[0]} {pwmCmd}0";
+                     }
+                     else
+                     {
+                         foreach(var line in onLines)
+                            yield return line;
+                     }
                      
-                     foreach (var line in Rasterizer.Rasterize(tempImg, sVal, fVal, interval, minSeg, bicubic, dither, pwmCmd))
+                     foreach (var line in Rasterizer.Rasterize(tempImg, sVal, fVal, interval, minSeg, bicubic, dither, pwmCmd, travelSpeed))
                      {
                          yield return line;
                      }
@@ -315,7 +327,7 @@ public class MarlinGenerator : IGCodeGenerator
     }
     
     // Copy helper from GrblGenerator (private there)
-    private void AddObjectToPath(GraphicsPath path, LaserObject obj)
+    private void AddObjectToPath(GraphicsPath path, LaserObject obj, bool closeOpenPaths = true)
     {
         if (!obj.IsEnabled) return;
 
@@ -325,7 +337,7 @@ public class MarlinGenerator : IGCodeGenerator
             {
                 foreach (var child in group.Children)
                 {
-                    AddObjectToPath(groupPath, child);
+                    AddObjectToPath(groupPath, child, closeOpenPaths);
                 }
                 if (group.Rotation != 0 && groupPath.PointCount > 0)
                 {
@@ -362,7 +374,7 @@ public class MarlinGenerator : IGCodeGenerator
                 if (lp.Points.Count > 1)
                 {
                     gp.AddLines(lp.Points.ToArray());
-                    gp.CloseFigure(); 
+                    if (closeOpenPaths) gp.CloseFigure(); 
                     hasPath = true;
                 }
             }
@@ -373,7 +385,7 @@ public class MarlinGenerator : IGCodeGenerator
                     int count = lb.Points.Count;
                     int valid = count - (count - 1) % 3;
                     gp.AddBeziers(lb.Points.Take(valid).ToArray());
-                    gp.CloseFigure();
+                    if (closeOpenPaths) gp.CloseFigure();
                     hasPath = true;
                 }
             }
@@ -388,7 +400,8 @@ public class MarlinGenerator : IGCodeGenerator
 
             if (hasPath)
             {
-                if (obj.Rotation != 0)
+                // LaserText.GetPath() already applies Rotation
+                if (obj.Rotation != 0 && !(obj is LaserText))
                 {
                     float cx = obj.Position.X + obj.Size.Width / 2f;
                     float cy = obj.Position.Y + obj.Size.Height / 2f;

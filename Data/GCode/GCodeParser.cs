@@ -33,15 +33,15 @@ public class GCodeParser
 
             for (int i = 0; i < lines.Length; i++)
             {
-                var line = lines[i].Trim();
+                var rawLine = lines[i].Trim();
+                if (string.IsNullOrWhiteSpace(rawLine)) continue;
+
+                var line = StripComments(rawLine);
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                
-                // Comment
-                if (line.StartsWith(";") || line.StartsWith("(")) continue;
 
                 var cmd = new GCodeCommand
                 {
-                    OriginalCommand = line,
+                    OriginalCommand = rawLine,
                     LineIndex = i,
                     Start = new PointF(currentX, currentY),
                     Type = CommandType.Other,
@@ -49,29 +49,26 @@ public class GCodeParser
                     Power = currentPower
                 };
 
-                var parts = line.Split(' ');
                 bool hasMove = false;
                 float newX = currentX;
                 float newY = currentY;
 
-                foreach (var part in parts)
+                foreach (var (letter, valStr) in TokenizeWords(line))
                 {
-                    if (TryParseCode(part, out int code))
+                    if (letter == 'G' && int.TryParse(valStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int gCode))
                     {
-                        switch (code)
-                        {
-                            case 0: currentMode = CommandType.Travel; break; // G0 does NOT change S (modal)
-                            case 1: currentMode = CommandType.Cut; break;
-                            case 3:
-                            case 4: isLaserOn = true; break;
-                            case 5:
-                            case 30: isLaserOn = false; currentPower = 0; break;
-                        }
+                        if (gCode == 0) currentMode = CommandType.Travel; // G0 does NOT change S (modal)
+                        else if (gCode == 1) currentMode = CommandType.Cut;
                     }
-                    else if (part.StartsWith("X")) { newX = ParseValue(part.Substring(1)); hasMove = true; }
-                    else if (part.StartsWith("Y")) { newY = ParseValue(part.Substring(1)); hasMove = true; }
-                    else if (part.StartsWith("S")) { currentPower = ParseValue(part.Substring(1)); }
-                    else if (part.StartsWith("F")) { currentSpeed = ParseValue(part.Substring(1)); }
+                    else if (letter == 'M' && int.TryParse(valStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int mCode))
+                    {
+                        if (mCode == 3 || mCode == 4 || mCode == 106) isLaserOn = true;
+                        else if (mCode == 5 || mCode == 30 || mCode == 107) { isLaserOn = false; currentPower = 0; }
+                    }
+                    else if (letter == 'X') { newX = ParseValue(valStr); hasMove = true; }
+                    else if (letter == 'Y') { newY = ParseValue(valStr); hasMove = true; }
+                    else if (letter == 'S') { currentPower = ParseValue(valStr); }
+                    else if (letter == 'F') { currentSpeed = ParseValue(valStr); }
                 }
 
                 // If this line caused a move, assign the current mode
@@ -116,21 +113,46 @@ public class GCodeParser
         return 0;
     }
 
-    /// <summary>
-    /// Parses a G/M word with an exact numeric code, e.g. "G1" -> 1, "M30" -> 30,
-    /// "M3S500" -> 3 (letter followed by digits, then optional words).
-    /// Returns false for axis words ("X10") or anything without a numeric code.
-    /// </summary>
-    private static bool TryParseCode(string part, out int code)
+    private static string StripComments(string line)
     {
-        code = 0;
-        if (part.Length < 2) return false;
-        char letter = part[0];
-        if (letter != 'G' && letter != 'M') return false;
+        var sb = new System.Text.StringBuilder(line.Length);
+        bool inParen = false;
+        foreach (char c in line)
+        {
+            if (inParen)
+            {
+                if (c == ')') inParen = false;
+                continue;
+            }
+            if (c == ';') break;
+            if (c == '(') { inParen = true; continue; }
+            sb.Append(c);
+        }
+        return sb.ToString().Trim();
+    }
 
-        int i = 1;
-        while (i < part.Length && char.IsDigit(part[i])) i++;
-        if (i == 1) return false;
-        return int.TryParse(part.Substring(1, i - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out code);
+    private static IEnumerable<(char Letter, string Value)> TokenizeWords(string line)
+    {
+        int i = 0;
+        while (i < line.Length)
+        {
+            char c = line[i];
+            if (!char.IsLetter(c))
+            {
+                i++;
+                continue;
+            }
+            char letter = char.ToUpperInvariant(c);
+            i++;
+            int start = i;
+            while (i < line.Length && (char.IsDigit(line[i]) || line[i] == '.' || line[i] == '-' || line[i] == '+'))
+            {
+                i++;
+            }
+            if (i > start)
+            {
+                yield return (letter, line.Substring(start, i - start));
+            }
+        }
     }
 }

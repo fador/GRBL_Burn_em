@@ -99,6 +99,7 @@ public partial class MainForm
         _cmbWarpMethod.Items.AddRange(new object[] { "Stretch", "Align" });
         tsRow4.Items.Add(_cmbWarpMethod);
         
+        _topToolbarPanel.Controls.Add(tsRow3);
         _topToolbarPanel.Controls.Add(tsRow4);
         
         this.Controls.Add(_topToolbarPanel); 

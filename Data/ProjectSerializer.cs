@@ -81,7 +81,9 @@ public class LaserTextDto : LaserObjectDto
     public float VerticalOffset { get; set; }
     public bool ReversePath { get; set; }
     public bool UpsideDown { get; set; }
+    public TextWarpMethod WarpMethod { get; set; } = TextWarpMethod.Align;
     public FontStyle FontStyle { get; set; }
+    public TextAnchor Anchor { get; set; } = TextAnchor.Start;
 }
 
 public class LaserBezierDto : LaserObjectDto
@@ -150,7 +152,8 @@ public static class ProjectSerializer
             dto = new LaserTextDto
             {
                 Text = t.Text, FontName = t.FontName, FontSize = t.FontSize, PathId = t.PathId, PathOffset = t.PathOffset,
-                VerticalOffset = t.VerticalOffset, ReversePath = t.ReversePath, UpsideDown = t.UpsideDown, FontStyle = t.FontStyle
+                VerticalOffset = t.VerticalOffset, ReversePath = t.ReversePath, UpsideDown = t.UpsideDown,
+                WarpMethod = t.WarpMethod, FontStyle = t.FontStyle, Anchor = t.Anchor
             };
         }
         else if (obj is LaserCircle c)
@@ -207,7 +210,8 @@ public static class ProjectSerializer
             var imgObj = new LaserImage { ImagePath = i.ImagePath, MaskId = i.MaskId };
             
             string? base64Data = null;
-            if (i.ImageLibraryIndex.HasValue && imageLibrary != null && i.ImageLibraryIndex.Value < imageLibrary.Count)
+            if (i.ImageLibraryIndex.HasValue && imageLibrary != null &&
+                i.ImageLibraryIndex.Value >= 0 && i.ImageLibraryIndex.Value < imageLibrary.Count)
             {
                 base64Data = imageLibrary[i.ImageLibraryIndex.Value];
             }
@@ -236,7 +240,7 @@ public static class ProjectSerializer
                 try 
                 { 
                     using var fs = new FileStream(i.ImagePath, FileMode.Open, FileAccess.Read);
-                    var temp = new Bitmap(fs); 
+                    using var temp = new Bitmap(fs); 
                     imgObj.Image = new Bitmap(temp);
                 } catch {}
             }
@@ -254,7 +258,9 @@ public static class ProjectSerializer
                 VerticalOffset = t.VerticalOffset,
                 ReversePath = t.ReversePath,
                 UpsideDown = t.UpsideDown,
-                FontStyle = t.FontStyle
+                WarpMethod = t.WarpMethod,
+                FontStyle = t.FontStyle,
+                Anchor = t.Anchor
             };
         }
         else if (objDto is LaserCircleDto)
@@ -276,6 +282,7 @@ public static class ProjectSerializer
                 var child = FromDto(childDto, imageLibrary);
                 if (child != null)
                 {
+                    child.Parent = groupObj;
                     groupObj.Children.Add(child);
                 }
             }
@@ -299,6 +306,28 @@ public static class ProjectSerializer
         return obj;
     }
 
+    private static void DeduplicateImages(LaserObjectDto objDto, List<string> imageLibrary)
+    {
+        if (objDto is LaserImageDto imgDto && !string.IsNullOrEmpty(imgDto.Base64Data))
+        {
+            int index = imageLibrary.IndexOf(imgDto.Base64Data);
+            if (index == -1)
+            {
+                index = imageLibrary.Count;
+                imageLibrary.Add(imgDto.Base64Data);
+            }
+            imgDto.ImageLibraryIndex = index;
+            imgDto.Base64Data = "";
+        }
+        else if (objDto is LaserGroupDto grpDto)
+        {
+            foreach (var child in grpDto.Children)
+            {
+                DeduplicateImages(child, imageLibrary);
+            }
+        }
+    }
+
     public static void Save(string path)
     {
         var dto = new ProjectDataDto();
@@ -317,19 +346,11 @@ public static class ProjectSerializer
         foreach (var obj in ProjectState.Instance.Objects)
         {
             var objDto = ToDto(obj);
-            if (objDto is LaserImageDto imgDto && !string.IsNullOrEmpty(imgDto.Base64Data))
+            if (objDto != null)
             {
-                int index = dto.ImageLibrary.IndexOf(imgDto.Base64Data);
-                if (index == -1)
-                {
-                    index = dto.ImageLibrary.Count;
-                    dto.ImageLibrary.Add(imgDto.Base64Data);
-                }
-                imgDto.ImageLibraryIndex = index;
-                imgDto.Base64Data = ""; 
+                DeduplicateImages(objDto, dto.ImageLibrary);
+                dto.Objects.Add(objDto);
             }
-            
-            if (objDto != null) dto.Objects.Add(objDto);
         }
 
         var options = new JsonSerializerOptions { WriteIndented = true };
@@ -365,8 +386,10 @@ public static class ProjectSerializer
         
         if (dto == null) return;
         
+        ProjectState.Instance.SelectedObjects = new List<LaserObject>();
         ProjectState.Instance.Objects.Clear();
         ProjectState.Instance.Layers.Clear();
+        grbl_burn_em.Data.Commands.CommandManager.Instance.Clear();
 
         foreach (var lDto in dto.Layers) 
         {

@@ -12,9 +12,11 @@ namespace grbl_burn_em.Data.Generators;
 
 public static class Rasterizer
 {
-    public static IEnumerable<string> Rasterize(LaserImage image, float maxPower, float speed, float lineInterval, float minSegmentLength, bool enableBicubic, bool enableDithering, string pwmCmd = "S")
+    public static IEnumerable<string> Rasterize(LaserImage image, float maxPower, float speed, float lineInterval, float minSegmentLength, bool enableBicubic, bool enableDithering, string pwmCmd = "S", float? travelSpeed = null)
     {
         if (image.Image == null) yield break;
+        if (lineInterval <= 0) lineInterval = 0.1f;
+        if (string.IsNullOrWhiteSpace(pwmCmd)) pwmCmd = "S";
 
         // Grbl M4 Dynamic Power Mode:
         // S0 = 0% power, S{maxPower} = 100% power.
@@ -249,7 +251,9 @@ public static class Rasterizer
         }
         
         if (disposeBmp) scanBmp.Dispose();
-        yield return FormattableString.Invariant($"G0 {pwmCmd}0"); 
+        yield return FormattableString.Invariant($"G1 {pwmCmd}0");
+        if (travelSpeed.HasValue && travelSpeed.Value > 0)
+            yield return FormattableString.Invariant($"G0 F{travelSpeed.Value:F0}");
     }
 
     private static void ApplyDithering(Bitmap bmp)

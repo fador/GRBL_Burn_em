@@ -98,7 +98,8 @@ namespace grbl_burn_em.Data.Generators
 
                 // Rotations
                 var rotations = new List<double>();
-                for (double angle = 0; angle < 360; angle += Theta) rotations.Add(angle);
+                double stepTheta = Theta > 0 ? Theta : 90;
+                for (double angle = 0; angle < 360; angle += stepTheta) rotations.Add(angle);
 
                 // Search Grid
                 foreach (var pt in gridPoints)
@@ -335,7 +336,8 @@ namespace grbl_burn_em.Data.Generators
                  
                  // Rotations
                  var rotations = new List<double>();
-                 for (double angle = 0; angle < 360; angle += Theta) rotations.Add(angle);
+                 double stepTheta = Theta > 0 ? Theta : 90;
+                 for (double angle = 0; angle < 360; angle += stepTheta) rotations.Add(angle);
 
                  // Check for "0 degrees" first preference? 
                  // The sorted gridPoints prioritize distance. 
@@ -525,7 +527,7 @@ namespace grbl_burn_em.Data.Generators
                 
                 // We need the Absolute World Coordinates of the vertices.
                 
-                var mat = new System.Drawing.Drawing2D.Matrix();
+                using var mat = new System.Drawing.Drawing2D.Matrix();
                 float cx = obj.Position.X + obj.Size.Width / 2f;
                 float cy = obj.Position.Y + obj.Size.Height / 2f;
                 mat.RotateAt(obj.Rotation, new PointF(cx, cy));
@@ -552,7 +554,7 @@ namespace grbl_burn_em.Data.Generators
                     new PointF(x, y + h)
                 };
                 
-                var mat = new System.Drawing.Drawing2D.Matrix();
+                using var mat = new System.Drawing.Drawing2D.Matrix();
                 float cx = x + w / 2f;
                 float cy = y + h / 2f;
                 mat.RotateAt(rect.Rotation, new PointF(cx, cy));
@@ -570,7 +572,7 @@ namespace grbl_burn_em.Data.Generators
                 float cy = circ.Position.Y + ry;
                 
                 // Rotation affects the ellipse axis
-                var mat = new System.Drawing.Drawing2D.Matrix();
+                using var mat = new System.Drawing.Drawing2D.Matrix();
                 mat.RotateAt(circ.Rotation, new PointF(cx, cy));
                 
                 var polyPts = new PointF[segs];
@@ -589,7 +591,8 @@ namespace grbl_burn_em.Data.Generators
             {
                // Container-First Approach
                var allChildren = new List<Polygon>();
-               CollectPolygons(group, new System.Drawing.Drawing2D.Matrix(), allChildren);
+               using var identity = new System.Drawing.Drawing2D.Matrix();
+               CollectPolygons(group, identity, allChildren);
                
                if (allChildren.Count == 0) return null;
                
@@ -638,7 +641,7 @@ namespace grbl_burn_em.Data.Generators
                     new PointF(x, y + h)
                 };
                 
-                var mat = new System.Drawing.Drawing2D.Matrix();
+                using var mat = new System.Drawing.Drawing2D.Matrix();
                 float cx = x + w / 2f;
                 float cy = y + h / 2f;
                 mat.RotateAt(obj.Rotation, new PointF(cx, cy));
@@ -653,7 +656,10 @@ namespace grbl_burn_em.Data.Generators
         {
             if (obj is LaserGroup group)
             {
-                 foreach(var child in group.Children)
+                 var children = group.Rotation != 0
+                     ? (IEnumerable<LaserObject>)LaserGroup.CreateRotatedChildren(group)
+                     : group.Children;
+                 foreach(var child in children)
                  {
                      CollectPolygons(child, parentMat, collector);
                  }

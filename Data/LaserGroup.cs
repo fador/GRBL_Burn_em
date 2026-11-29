@@ -102,9 +102,20 @@ public class LaserGroup : LaserObject
                             ib.Points[i] = RotatePoint(ib.Points[i], cx, cy, cos, sin);
                         ib.UpdateBounds();
                     }
+                    else if (inner is LaserText it)
+                    {
+                        it.Position = RotatePoint(it.Position, cx, cy, cos, sin);
+                        it.Rotation += group.Rotation;
+                    }
                     else
                     {
-                        inner.Position = RotatePoint(inner.Position, cx, cy, cos, sin);
+                        PointF center = new PointF(
+                            inner.Position.X + inner.Size.Width / 2f,
+                            inner.Position.Y + inner.Size.Height / 2f);
+                        PointF newCenter = RotatePoint(center, cx, cy, cos, sin);
+                        inner.Position = new PointF(
+                            newCenter.X - inner.Size.Width / 2f,
+                            newCenter.Y - inner.Size.Height / 2f);
                         inner.Rotation += group.Rotation;
                     }
                     result.Add(inner);
@@ -145,14 +156,26 @@ public class LaserGroup : LaserObject
 
     public override bool HitTest(PointF point, float tolerance)
     {
+        PointF testPoint = point;
+        if (Rotation != 0)
+        {
+            var ub = GetUnrotatedBounds();
+            if (!ub.IsEmpty)
+            {
+                float cx = ub.X + ub.Width / 2f;
+                float cy = ub.Y + ub.Height / 2f;
+                float rad = -Rotation * (float)Math.PI / 180f;
+                testPoint = RotatePoint(point, cx, cy, (float)Math.Cos(rad), (float)Math.Sin(rad));
+            }
+        }
         foreach (var child in Children)
         {
-            if (child.HitTest(point, tolerance)) return true;
+            if (child.HitTest(testPoint, tolerance)) return true;
         }
         return false;
     }
 
-    public override RectangleF GetBounds()
+    private RectangleF GetUnrotatedBounds()
     {
         if (Children.Count == 0) return RectangleF.Empty;
         
@@ -177,6 +200,32 @@ public class LaserGroup : LaserObject
         
         if (!hasBounds) return RectangleF.Empty;
         
+        return new RectangleF(minX, minY, maxX - minX, maxY - minY);
+    }
+
+    public override RectangleF GetBounds()
+    {
+        var ub = GetUnrotatedBounds();
+        if (ub.IsEmpty || Rotation == 0) return ub;
+
+        float cx = ub.X + ub.Width / 2f;
+        float cy = ub.Y + ub.Height / 2f;
+        float rad = Rotation * (float)Math.PI / 180f;
+        float cos = (float)Math.Cos(rad);
+        float sin = (float)Math.Sin(rad);
+
+        var corners = new[]
+        {
+            RotatePoint(new PointF(ub.Left, ub.Top), cx, cy, cos, sin),
+            RotatePoint(new PointF(ub.Right, ub.Top), cx, cy, cos, sin),
+            RotatePoint(new PointF(ub.Right, ub.Bottom), cx, cy, cos, sin),
+            RotatePoint(new PointF(ub.Left, ub.Bottom), cx, cy, cos, sin)
+        };
+
+        float minX = corners.Min(p => p.X);
+        float minY = corners.Min(p => p.Y);
+        float maxX = corners.Max(p => p.X);
+        float maxY = corners.Max(p => p.Y);
         return new RectangleF(minX, minY, maxX - minX, maxY - minY);
     }
     
@@ -207,6 +256,7 @@ public class LaserGroup : LaserObject
             IsEnabled = this.IsEnabled,
             Power = this.Power,
             Speed = this.Speed,
+            Mode = this.Mode,
             Position = this.Position,
             Rotation = this.Rotation,
             Size = this.Size,

@@ -20,10 +20,13 @@ public class PluginManager : IPluginHost
 
     private List<IPlugin> _plugins = new();
     private MainForm? _mainForm;
+    private bool _initialized = false;
 
     public void Initialize(MainForm mainForm)
     {
         _mainForm = mainForm;
+        if (_initialized) return;
+        _initialized = true;
         LoadPlugins();
     }
 
@@ -40,7 +43,16 @@ public class PluginManager : IPluginHost
             try
             {
                 var asm = Assembly.LoadFrom(file);
-                foreach (var type in asm.GetTypes())
+                Type[] types;
+                try
+                {
+                    types = asm.GetTypes();
+                }
+                catch (ReflectionTypeLoadException rtle)
+                {
+                    types = rtle.Types.Where(t => t != null).ToArray()!;
+                }
+                foreach (var type in types)
                 {
                     if (typeof(IPlugin).IsAssignableFrom(type) && !type.IsInterface && !type.IsAbstract)
                     {
@@ -80,7 +92,7 @@ public class PluginManager : IPluginHost
 
     public void AddObject(LaserObject obj)
     {
-        ProjectState.Instance.AddObject(obj);
+        Commands.CommandManager.Instance.Execute(new Commands.AddObjectCommand(obj));
         _mainForm?.RefreshObjectList(); // Helper to refresh list if needed, or binding logic handles it
     }
 

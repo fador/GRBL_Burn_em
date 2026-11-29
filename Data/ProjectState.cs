@@ -74,6 +74,11 @@ public class ProjectState : INotifyPropertyChanged
     public void RemoveObject(LaserObject obj)
     {
         Objects.Remove(obj);
+        if (_selectedObjects.Remove(obj))
+        {
+            OnPropertyChanged(nameof(SelectedObjects));
+            OnPropertyChanged(nameof(SelectedObject));
+        }
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;

@@ -126,6 +126,25 @@ public class ArrayLayoutGenerator
 
     private void ApplyScale(LaserObject obj, float scale)
     {
+        if (obj is LaserGroup group)
+        {
+            // Recursively scale children around the GROUP bounds center
+            var gb = group.GetBounds();
+            var groupCenter = new PointF(gb.X + gb.Width / 2f, gb.Y + gb.Height / 2f);
+
+            foreach (var child in group.Children)
+            {
+                var cb = child.GetBounds();
+                var childCenter = new PointF(cb.X + cb.Width / 2f, cb.Y + cb.Height / 2f);
+                float dx = (childCenter.X - groupCenter.X) * (scale - 1f);
+                float dy = (childCenter.Y - groupCenter.Y) * (scale - 1f);
+
+                ShiftObject(child, dx, dy);
+                ApplyScale(child, scale);
+            }
+            return;
+        }
+
         // Scale around center
         var center = new PointF(obj.Position.X + obj.Size.Width / 2f, obj.Position.Y + obj.Size.Height / 2f);
         
@@ -155,27 +174,18 @@ public class ArrayLayoutGenerator
             }
             path.UpdateBounds(); // Recalc Size and Position
         }
-        else if (obj is LaserGroup group)
+        else if (obj is LaserBezier bezier)
         {
-             // Recursively scale children around the GROUP center
-             var groupCenter = center;
-             
-             foreach(var child in group.Children)
-             {
-                 // We apply scale to child relative to GROUP center
-                 // 1. Position shift
-                 float dx = child.Position.X - groupCenter.X;
-                 float dy = child.Position.Y - groupCenter.Y;
-                 
-                 dx *= scale;
-                 dy *= scale;
-                 
-                 child.Position = new PointF(groupCenter.X + dx, groupCenter.Y + dy);
-                 
-                 // 2. Scale the child itself (recursive)
-                 ApplyScale(child, scale);
-             }
-             // group.UpdateBounds(); // Not implemented in snippet, but GetBounds() works dynamically.
+            var oldCenter = center;
+            for (int i = 0; i < bezier.Points.Count; i++)
+            {
+                float px = bezier.Points[i].X - oldCenter.X;
+                float py = bezier.Points[i].Y - oldCenter.Y;
+                px *= scale;
+                py *= scale;
+                bezier.Points[i] = new PointF(px + oldCenter.X, py + oldCenter.Y);
+            }
+            bezier.UpdateBounds();
         }
     }
 
@@ -188,6 +198,13 @@ public class ArrayLayoutGenerator
             for (int i = 0; i < path.Points.Count; i++)
             {
                 path.Points[i] = new PointF(path.Points[i].X + dx, path.Points[i].Y + dy);
+            }
+        }
+        else if (obj is LaserBezier bezier)
+        {
+            for (int i = 0; i < bezier.Points.Count; i++)
+            {
+                bezier.Points[i] = new PointF(bezier.Points[i].X + dx, bezier.Points[i].Y + dy);
             }
         }
         else if (obj is LaserGroup group)

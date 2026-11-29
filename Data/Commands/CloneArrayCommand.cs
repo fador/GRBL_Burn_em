@@ -15,6 +15,7 @@ public class CloneArrayCommand : ICommand
     private List<LaserObject> _newObjects = new();
     private List<LaserObject> _sourceObjects;
     private ArrayParameters _params;
+    private bool _hasGenerated = false;
 
     public CloneArrayCommand(IEnumerable<LaserObject> source, ArrayParameters parameters)
     {
@@ -24,21 +25,23 @@ public class CloneArrayCommand : ICommand
 
     public void Execute()
     {
-        _newObjects.Clear();
-        var generator = new ArrayLayoutGenerator(_params.Seed);
-        
-        var generated = generator.Generate(_sourceObjects, _params);
+        if (!_hasGenerated)
+        {
+            _newObjects.Clear();
+            var generator = new ArrayLayoutGenerator(_params.Seed);
+            _newObjects.AddRange(generator.Generate(_sourceObjects, _params));
+            _hasGenerated = true;
+        }
 
         // Remove source objects (replacement logic)
         foreach (var src in _sourceObjects)
         {
-            ProjectState.Instance.Objects.Remove(src);
+            ProjectState.Instance.RemoveObject(src);
         }
 
-        foreach (var obj in generated)
+        foreach (var obj in _newObjects)
         {
-            _newObjects.Add(obj);
-            ProjectState.Instance.Objects.Add(obj);
+            ProjectState.Instance.AddObject(obj);
         }
 
         ProjectState.Instance.SelectedObjects = new List<LaserObject>(_newObjects);
@@ -48,12 +51,12 @@ public class CloneArrayCommand : ICommand
     {
         foreach (var obj in _newObjects)
         {
-            ProjectState.Instance.Objects.Remove(obj);
+            ProjectState.Instance.RemoveObject(obj);
         }
         
         foreach(var obj in _sourceObjects)
         {
-             ProjectState.Instance.Objects.Add(obj);
+             ProjectState.Instance.AddObject(obj);
         }
         
         ProjectState.Instance.SelectedObjects = new List<LaserObject>(_sourceObjects);

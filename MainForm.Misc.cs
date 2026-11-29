@@ -7,7 +7,7 @@ public partial class MainForm
 {
     public List<string> GetRegisteredGeneratorNames()
     {
-        var names = new List<string> { "Grbl", "Dummy" };
+        var names = new List<string> { "Grbl", "Marlin", "Dummy" };
         foreach (var gen in _gcodeGenerators)
         {
             if (!names.Contains(gen.Name))

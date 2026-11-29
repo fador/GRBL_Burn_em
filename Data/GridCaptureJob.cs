@@ -82,7 +82,7 @@ namespace grbl_burn_em.Data
             }
             
             // Execute
-            CameraManager.Instance.CapturedFrames.Clear();
+            CameraManager.Instance.ClearCapturedFrames();
             
             foreach (var pt in points)
             {

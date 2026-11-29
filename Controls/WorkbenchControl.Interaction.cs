@@ -142,7 +142,8 @@ namespace grbl_burn_em.Controls
         
                         t.UpdateTextSize();
                         
-                        ProjectState.Instance.AddObject(t);
+                        var cmd = new AddObjectCommand(t);
+                        CommandManager.Instance.Execute(cmd);
         
                         // Auto-select
                         ProjectState.Instance.SelectedObjects = new List<LaserObject> { t };
@@ -220,6 +221,8 @@ namespace grbl_burn_em.Controls
                             _isMoving = true;
                             _dragStartPos = snappedPos;
                             _moveStartPos = snappedPos;
+                            _accumulatedMoveDx = 0;
+                            _accumulatedMoveDy = 0;
                         }
                     }
                     else
@@ -232,6 +235,8 @@ namespace grbl_burn_em.Controls
                             _isMoving = true;
                             _dragStartPos = snappedPos;
                             _moveStartPos = snappedPos;
+                            _accumulatedMoveDx = 0;
+                            _accumulatedMoveDy = 0;
                         }
                         else
                         {
@@ -241,6 +246,8 @@ namespace grbl_burn_em.Controls
                             _isMoving = true;
                             _dragStartPos = snappedPos;
                             _moveStartPos = snappedPos;
+                            _accumulatedMoveDx = 0;
+                            _accumulatedMoveDy = 0;
                         }
                     }
                 }
@@ -294,6 +301,7 @@ namespace grbl_burn_em.Controls
             long now = DateTime.Now.Ticks;
             if (now - _lastUpdateTicks > 500000) // 50ms
             {
+                 _lastUpdateTicks = now;
                  MousePositionChanged?.Invoke(worldPos);
             }
 
@@ -386,6 +394,8 @@ namespace grbl_burn_em.Controls
                     {
                         MoveObject(obj, incDx, incDy);
                     }
+                    _accumulatedMoveDx += incDx;
+                    _accumulatedMoveDy += incDy;
                     _dragStartPos = effectivePos; // Update to the position we moved TO
                 }
                 
@@ -589,9 +599,9 @@ namespace grbl_burn_em.Controls
             {
                 _isMoving = false;
                 
-                // Calculate Total Move Delta
-                float dx = _currentMouseWorld.X - _moveStartPos.X;
-                float dy = _currentMouseWorld.Y - _moveStartPos.Y;
+                // Use the exact accumulated snapped move delta applied during OnMouseMove
+                float dx = _accumulatedMoveDx;
+                float dy = _accumulatedMoveDy;
                 bool movedSignificantly = Math.Abs(dx) > 0.001 || Math.Abs(dy) > 0.001;
 
                 if (movedSignificantly)
@@ -689,6 +699,10 @@ namespace grbl_burn_em.Controls
             _isDragging = false;
             _isMoving = false;
             _isResizing = false;
+            _isRotating = false;
+            _isMeasuring = false;
+            _accumulatedMoveDx = 0;
+            _accumulatedMoveDy = 0;
             _interactionObject = null;
             _dragHandleIndex = -1;
             _initialGroupBounds = null;
@@ -958,6 +972,12 @@ namespace grbl_burn_em.Controls
                 if (_currentBezier.Points.Count < 4) // Minimum 1 segment
                 {
                     ProjectState.Instance.RemoveObject(_currentBezier);
+                }
+                else
+                {
+                    var finalized = _currentBezier;
+                    ProjectState.Instance.RemoveObject(finalized);
+                    CommandManager.Instance.Execute(new AddObjectCommand(finalized));
                 }
                 _currentBezier = null;
                 Invalidate();

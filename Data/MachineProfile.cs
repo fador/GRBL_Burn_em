@@ -30,7 +30,7 @@ public class MachineProfile
     public float DefaultTravelSpeed { get; set; } = 5000f;
 
     // Commands (Laser / Spindle)
-    public string ToolOnCommand { get; set; } = "M3";
+    public string ToolOnCommand { get; set; } = "M4";
     public string ToolOffCommand { get; set; } = "M5";
     public bool EnablePWM { get; set; } = true;
     public string PwmCommand { get; set; } = "S";

@@ -368,23 +368,26 @@ public class SvgImporter
 
              if (bitmap != null)
              {
-                 var lImg = new LaserImage();
-                 lImg.Name = elem.Attribute("id")?.Value ?? "Image";
-                 lImg.Image = new Bitmap(bitmap);
-                 lImg.Size = new SizeF(w, h);
-                 
-                  // Transform position
-                 var pts = new PointF[] { new PointF(x, y) };
-                 transform.TransformPoints(pts);
-                 
-                 // Used scale from matrix
-                 float scaleX = (float)Math.Sqrt(transform.Elements[0] * transform.Elements[0] + transform.Elements[1] * transform.Elements[1]);
-                 
-                 lImg.Size = new SizeF(w * scaleX, h * scaleX);
-                 // Y-flip correction: SVG Top-Left becomes Laser Bottom-Left
-                 lImg.Position = new PointF(pts[0].X, pts[0].Y - lImg.Size.Height);
+                 using (bitmap)
+                 {
+                     var lImg = new LaserImage();
+                     lImg.Name = elem.Attribute("id")?.Value ?? "Image";
+                     lImg.Image = new Bitmap(bitmap);
+                     lImg.Size = new SizeF(w, h);
+                     
+                      // Transform position
+                     var pts = new PointF[] { new PointF(x, y) };
+                     transform.TransformPoints(pts);
+                     
+                     // Used scale from matrix
+                     float scaleX = (float)Math.Sqrt(transform.Elements[0] * transform.Elements[0] + transform.Elements[1] * transform.Elements[1]);
+                     
+                     lImg.Size = new SizeF(w * scaleX, h * scaleX);
+                     // Y-flip correction: SVG Top-Left becomes Laser Bottom-Left
+                     lImg.Position = new PointF(pts[0].X, pts[0].Y - lImg.Size.Height);
 
-                 list.Add(lImg);
+                     list.Add(lImg);
+                 }
              }
          }
          catch { }
@@ -511,6 +514,7 @@ public class SvgImporter
             
             // Flatten for our internal logic (points list)
             gp.Flatten(null, AppConfiguration.Instance.SvgCurveQuality);
+            if (gp.PointCount == 0) return;
             backbonePath.Points = new List<PointF>(gp.PathPoints);
             backbonePath.UpdateBounds();
         }
@@ -539,10 +543,13 @@ public class SvgImporter
         if (string.IsNullOrEmpty(txt)) return;
 
         float fontSize = ParseDimension(GetStyleOrAttribute(textElem, "font-size"), 12);
+        float scaleFactor = (float)Math.Sqrt(transform.Elements[0] * transform.Elements[0] + transform.Elements[1] * transform.Elements[1]);
+        if (scaleFactor > 0.0001f) fontSize *= scaleFactor;
         string fontFamily = ValidateFont(GetStyleOrAttribute(textElem, "font-family"));
         
-        FontFamily ffm;
-        try { ffm = new FontFamily(fontFamily); } catch { ffm = FontFamily.GenericSansSerif; }
+        FontFamily ffmTmp;
+        try { ffmTmp = new FontFamily(fontFamily); } catch { ffmTmp = new FontFamily(FontFamily.GenericSansSerif.Name); }
+        using var ffm = ffmTmp;
         
         var lText = new LaserText()
         {
@@ -561,17 +568,20 @@ public class SvgImporter
         else lText.Anchor = TextAnchor.Start;
 
         // Attributes
-        string startOffsetStr = textPathElem.Attribute("startOffset")?.Value;
+        string? startOffsetStr = textPathElem.Attribute("startOffset")?.Value;
         if (!string.IsNullOrEmpty(startOffsetStr))
         {
-            if (startOffsetStr!.EndsWith("%"))
+            if (startOffsetStr.EndsWith("%"))
             {
-                 float pct = float.Parse(startOffsetStr.TrimEnd('%'), CultureInfo.InvariantCulture) / 100f;
-                 // Calculate length
-                 float totalLen = 0;
-                 for(int i=0; i<backbonePath.Points.Count-1; i++) 
-                    totalLen += (float)Math.Sqrt(Math.Pow(backbonePath.Points[i+1].X - backbonePath.Points[i].X, 2) + Math.Pow(backbonePath.Points[i+1].Y - backbonePath.Points[i].Y, 2));
-                 lText.PathOffset = totalLen * pct;
+                 if (float.TryParse(startOffsetStr.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out float pctVal))
+                 {
+                     float pct = pctVal / 100f;
+                     // Calculate length
+                     float totalLen = 0;
+                     for(int i=0; i<backbonePath.Points.Count-1; i++) 
+                        totalLen += (float)Math.Sqrt(Math.Pow(backbonePath.Points[i+1].X - backbonePath.Points[i].X, 2) + Math.Pow(backbonePath.Points[i+1].Y - backbonePath.Points[i].Y, 2));
+                     lText.PathOffset = totalLen * pct;
+                 }
             }
             else
             {
@@ -608,7 +618,7 @@ public class SvgImporter
         float cellAscent = ffm.GetCellAscent(lText.FontStyle);
         float baselineY = (fontSize * cellAscent) / emHeight;
 
-        var mat = new Matrix();
+        using var mat = new Matrix();
         mat.Translate(0, -baselineY);
         tempTextGp.Transform(mat);
         
@@ -1093,11 +1103,11 @@ public class SvgImporter
     {
         if (string.IsNullOrEmpty(s)) return def;
         s = s.Trim();
-        if (s.EndsWith("px")) return float.Parse(s.Substring(0, s.Length - 2), CultureInfo.InvariantCulture);
-        if (s.EndsWith("mm")) return float.Parse(s.Substring(0, s.Length - 2), CultureInfo.InvariantCulture) * 3.7795f; // 96 dpi
-        if (s.EndsWith("cm")) return float.Parse(s.Substring(0, s.Length - 2), CultureInfo.InvariantCulture) * 37.795f;
-        if (s.EndsWith("in")) return float.Parse(s.Substring(0, s.Length - 2), CultureInfo.InvariantCulture) * 96f;
-        if (s.EndsWith("pt")) return float.Parse(s.Substring(0, s.Length - 2), CultureInfo.InvariantCulture) * 1.3333f; // 96/72
+        if (s.EndsWith("px")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : def;
+        if (s.EndsWith("mm")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 3.7795f : def; // 96 dpi
+        if (s.EndsWith("cm")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 37.795f : def;
+        if (s.EndsWith("in")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 96f : def;
+        if (s.EndsWith("pt")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 1.3333f : def; // 96/72
         if (s.EndsWith("%")) return def; // Not supported properly without context, return default or 0? 
         
         if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float res)) return res;
@@ -1146,7 +1156,10 @@ public class SvgImporter
             {
                 case "matrix":
                     if (nums.Length == 6)
-                        mat.Multiply(new Matrix(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]));
+                    {
+                        using var mm = new Matrix(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]);
+                        mat.Multiply(mm);
+                    }
                     break;
                 case "translate":
                     if (nums.Length == 1) mat.Translate(nums[0], 0);

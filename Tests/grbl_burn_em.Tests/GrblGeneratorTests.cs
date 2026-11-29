@@ -19,6 +19,7 @@ public class GrblGeneratorTests
 
     private void SetupDefaultLayer(Guid id)
     {
+        AppConfiguration.Reset();
         ProjectState.Instance.Layers.Clear();
         ProjectState.Instance.Layers.Add(new Layer("Default", Color.Black)
         {
@@ -38,7 +39,7 @@ public class GrblGeneratorTests
 
         Assert.Contains("G21", gcode);
         Assert.Contains("G90", gcode);
-        Assert.Contains("M3 S0", gcode);
+        Assert.Contains("M4 S0", gcode);
         Assert.Contains("M5", gcode);
         Assert.Contains("G0 X0 Y0", gcode);
     }

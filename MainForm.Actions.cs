@@ -82,7 +82,7 @@ public partial class MainForm
                     lImg.ImagePath = ofd.FileName;
                     
                     using var stream = new FileStream(ofd.FileName, FileMode.Open, FileAccess.Read);
-                    var lbmp = new Bitmap(stream);
+                    using var lbmp = new Bitmap(stream);
                     lImg.Image = new Bitmap(lbmp); 
                     
                     lImg.Position = new PointF(0, 0);
@@ -113,8 +113,22 @@ public partial class MainForm
     }
 
 
+    private static bool IsTextInputFocused(Control? control)
+    {
+        while (control is ContainerControl container && container.ActiveControl != null && container.ActiveControl != control)
+        {
+            control = container.ActiveControl;
+        }
+        return control is TextBoxBase || control is NumericUpDown || control is ComboBox || control is DataGridViewTextBoxEditingControl;
+    }
+
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (IsTextInputFocused(this.ActiveControl))
+        {
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
         if (keyData == (Keys.Control | Keys.Z))
         {
             CommandManager.Instance.Undo();
@@ -124,6 +138,12 @@ public partial class MainForm
         {
             CommandManager.Instance.Redo();
             return true;
+        }
+        if (keyData == (Keys.Control | Keys.X))
+        {
+             CopySelection();
+             DeleteSelection();
+             return true;
         }
         if (keyData == (Keys.Control | Keys.C))
         {
@@ -261,8 +281,8 @@ public partial class MainForm
         var obj2 = sel[1];
         
         LaserImage? img = obj1 as LaserImage ?? obj2 as LaserImage;
-        LaserObject? shape = (obj1 is LaserCircle || obj1 is LaserRectangle) ? obj1 :
-                             (obj2 is LaserCircle || obj2 is LaserRectangle) ? obj2 : null;
+        LaserObject? shape = (obj1 is LaserCircle || obj1 is LaserRectangle || obj1 is LaserPath) ? obj1 :
+                             (obj2 is LaserCircle || obj2 is LaserRectangle || obj2 is LaserPath) ? obj2 : null;
                              
         if (img != null && shape != null && img != shape)
         {
@@ -324,6 +344,17 @@ public partial class MainForm
     }
 
 
+    private static void SetNumericValue(NumericUpDown nud, float value)
+    {
+        if (float.IsNaN(value) || float.IsInfinity(value)) value = (float)nud.Minimum;
+        decimal dec;
+        try { dec = (decimal)value; }
+        catch (OverflowException) { dec = value < 0 ? nud.Minimum : nud.Maximum; }
+        if (dec < nud.Minimum) dec = nud.Minimum;
+        if (dec > nud.Maximum) dec = nud.Maximum;
+        nud.Value = dec;
+    }
+
     public bool UpdateSelectedObjects(bool updateListSelection = true)
     {
         var sel = ProjectState.Instance.SelectedObjects;
@@ -338,11 +369,11 @@ public partial class MainForm
             _nudSizeH.Enabled = true;
             _nudRotation.Enabled = true; 
 
-            _nudPosX.Value = (decimal)obj.Position.X;
-            _nudPosY.Value = (decimal)obj.Position.Y;
-            _nudSizeW.Value = (decimal)obj.Size.Width;
-            _nudSizeH.Value = (decimal)obj.Size.Height;
-            _nudRotation.Value = (decimal)obj.Rotation; 
+            SetNumericValue(_nudPosX, obj.Position.X);
+            SetNumericValue(_nudPosY, obj.Position.Y);
+            SetNumericValue(_nudSizeW, obj.Size.Width);
+            SetNumericValue(_nudSizeH, obj.Size.Height);
+            SetNumericValue(_nudRotation, obj.Rotation); 
             
             // Text Toolbar
             if (obj is LaserText txt)
@@ -357,7 +388,7 @@ public partial class MainForm
                 else if (_cmbFont.Items.Count > 0)
                      _cmbFont.SelectedIndex = 0; 
                     
-                _nudFontSize.Value = (decimal)txt.FontSize;
+                SetNumericValue(_nudFontSize, txt.FontSize);
                 _btnBold.Enabled = true;
                 _btnItalic.Enabled = true;
                 _btnBold.Checked = txt.FontStyle.HasFlag(FontStyle.Bold);
@@ -367,7 +398,7 @@ public partial class MainForm
                 _nudVerticalOffset.Enabled = true;
                 _chkReversePath.Enabled = true;
                 _chkUpsideDown.Enabled = true;
-                _nudVerticalOffset.Value = (decimal)txt.VerticalOffset;
+                SetNumericValue(_nudVerticalOffset, txt.VerticalOffset);
                 _chkReversePath.Checked = txt.ReversePath;
                 _chkUpsideDown.Checked = txt.UpsideDown;
                 _cmbWarpMethod.Enabled = true;
@@ -445,11 +476,20 @@ public partial class MainForm
             _btnItalic.Enabled = false;
             _btnBold.Checked = false;
             _btnItalic.Checked = false;
+            _trkPathOffset.Enabled = false;
+            _nudVerticalOffset.Enabled = false;
+            _chkReversePath.Enabled = false;
+            _chkUpsideDown.Enabled = false;
+            _cmbWarpMethod.Enabled = false;
+            _cmbWarpMethod.SelectedIndex = -1;
             
             _nudPosX.Value = 0;
             _nudPosY.Value = 0;
             _nudSizeW.Value = 0;
             _nudSizeH.Value = 0;
+            _nudRotation.Value = 0;
+            _nudVerticalOffset.Value = 0;
+            _trkPathOffset.Value = 0;
             _txtContent.Text = "";
 
             _lblLayerInfo.Text = "-";

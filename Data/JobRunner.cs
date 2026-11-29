@@ -34,9 +34,9 @@ public class JobRunner
     // acknowledged ('ok' drained) AND GRBL reports Idle. Give up if the machine goes
     // silent or never finishes.
     private long _completionWaitStartTicks;
-    private const long CompletionWaitTimeout = 10 * 60 * 10000000L; // 10 minutes
+    private const long CompletionWaitTimeout = 10 * 60 * 1000L; // 10 minutes (ms)
     private long _lastStatusTicks;
-    private const long StatusStarvationTimeout = 5 * 10000000L; // 5s without status reports
+    private const long StatusStarvationTimeout = 5 * 1000L; // 5s without status reports (ms)
 
     public event Action<int, int>? ProgressChanged; // Current, Total
     public event Action? JobCompleted;
@@ -62,6 +62,18 @@ public class JobRunner
 
     public void Start(IEnumerable<string> gcode)
     {
+        Thread? oldThread = null;
+        lock (_runnerLock)
+        {
+            if (_isRunning) return;
+            oldThread = _senderThread;
+        }
+
+        if (oldThread != null && oldThread.IsAlive)
+        {
+            oldThread.Join(500);
+        }
+
         lock (_runnerLock)
         {
             if (_isRunning) return;
@@ -73,12 +85,14 @@ public class JobRunner
             _sentLineLengths.Clear();
             _allLinesSent = false;
             _laserModeWarned = false;
+            _lastStatusTicks = Environment.TickCount64;
 
             _isRunning = true;
             _isPaused = false;
 
-            _cts = new CancellationTokenSource();
-            _senderThread = new Thread(SenderLoop);
+            var cts = new CancellationTokenSource();
+            _cts = cts;
+            _senderThread = new Thread(() => SenderLoop(cts.Token));
             _senderThread.IsBackground = true;
             _senderThread.Name = "JobSender";
             _senderThread.Start();
@@ -87,8 +101,11 @@ public class JobRunner
 
     public void Pause()
     {
-        if (!_isRunning) return;
-        _isPaused = true;
+        lock (_runnerLock)
+        {
+            if (!_isRunning) return;
+            _isPaused = true;
+        }
         SerialInterface.Instance.Write("!");
 
         // Laser safety: only GRBL laser mode ($32=1) turns the laser off during feed
@@ -153,6 +170,20 @@ public class JobRunner
             _isRunning = false;
             _isPaused = false;
             _allLinesSent = false;
+            _cts?.Cancel();
+            _gcodeLines.Clear();
+            PendingCommandsCount = 0;
+            _currentBytes = 0;
+            _sentLineLengths.Clear();
+        }
+        if (SerialInterface.Instance.IsConnected)
+        {
+            try
+            {
+                SerialInterface.Instance.EmptyBuffers();
+                SerialInterface.Instance.Write("\u0018");
+            }
+            catch { }
         }
         Debug.WriteLine($"JobRunner: {message}");
         Task.Run(() => JobFailed?.Invoke(message));
@@ -172,15 +203,17 @@ public class JobRunner
         {
             if (!_isRunning) return;
 
+            string trimmed = line.Trim();
+
             // GRBL sends 'ok' when a command is accepted into the planner buffer
-            // Or 'error'. In both cases, the command has left the RX buffer.
-            if (line.Contains("ok") || line.Contains("error"))
+            // Or 'error:N'. In both cases, the command has left the RX buffer.
+            if (trimmed == "ok" || trimmed.StartsWith("error:", StringComparison.OrdinalIgnoreCase) || trimmed == "error")
             {
                 DequeueCommand();
 
-                if (line.Contains("error"))
+                if (!trimmed.Equals("ok", StringComparison.OrdinalIgnoreCase))
                 {
-                    Debug.WriteLine($"GRBL Error: {line}");
+                    Debug.WriteLine($"GRBL Error: {trimmed}");
                 }
             }
             else if (line.Contains("ALARM:"))
@@ -215,22 +248,22 @@ public class JobRunner
         return false;
     }
 
-    private void SenderLoop()
+    private void SenderLoop(CancellationToken token)
     {
         try
         {
-            while (true)
+            while (!token.IsCancellationRequested)
             {
+                bool paused = false;
                 lock (_runnerLock)
                 {
-                    if (!_isRunning || (_cts != null && _cts.IsCancellationRequested)) break;
+                    if (!_isRunning || token.IsCancellationRequested) break;
 
                     if (_isPaused)
                     {
-                        continue;
+                        paused = true;
                     }
-
-                    if (_allLinesSent)
+                    else if (_allLinesSent)
                     {
                         // All lines were written to the wire. The job is only complete
                         // when every line was acknowledged by GRBL AND the machine is
@@ -250,8 +283,7 @@ public class JobRunner
                         // The machine stopped reporting status (serial dead / GRBL lockup).
                         if (bufferDrained && now - _lastStatusTicks > StatusStarvationTimeout)
                         {
-                            _isRunning = false;
-                            Task.Run(() => JobFailed?.Invoke("No status from the machine while waiting for the job to finish."));
+                            FailJob("No status from the machine while waiting for the job to finish.");
                             break;
                         }
 
@@ -259,8 +291,7 @@ public class JobRunner
                         // or the controller stopped mid-buffer).
                         if (now - _completionWaitStartTicks > CompletionWaitTimeout)
                         {
-                            _isRunning = false;
-                            Task.Run(() => JobFailed?.Invoke("Timed out waiting for the machine to finish."));
+                            FailJob("Timed out waiting for the machine to finish.");
                             break;
                         }
                     }
@@ -271,7 +302,8 @@ public class JobRunner
                         int lineBytes = lineToSend.Length;
 
                         // Check Output Buffer (Character Counting)
-                        if (_currentBytes + lineBytes <= MaxBufferSize)
+                        // Also allow sending a single oversized line when the buffer is empty so we don't deadlock.
+                        if (_currentBytes + lineBytes <= MaxBufferSize || (lineBytes > MaxBufferSize && _currentBytes == 0))
                         {
                             if (!SerialInterface.Instance.IsConnected)
                             {
@@ -309,7 +341,7 @@ public class JobRunner
                     }
                 }
 
-                Thread.Sleep(5); // Yield / Wait
+                Thread.Sleep(paused ? 20 : 5); // Yield / Wait outside lock
             }
         }
         catch (Exception ex)

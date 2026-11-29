@@ -6,30 +6,22 @@ namespace grbl_burn_em;
 
 public partial class MainForm
 {
+    private IGCodeGenerator GetActiveGenerator()
+    {
+        string generatorName = AppConfiguration.Instance.ActiveProfile.GCodeGenerator;
+
+        if (generatorName == "Grbl") return new GrblGenerator();
+        if (generatorName == "Marlin") return new MarlinGenerator();
+
+        var pluginGen = _gcodeGenerators.FirstOrDefault(g => g.Name == generatorName);
+        return pluginGen ?? new GrblGenerator();
+    }
+
     private void GenerateGCode()
     {
         if (!CheckSafetyBounds(ProjectState.Instance.Objects.ToList())) return;
 
-        string generatorName = AppConfiguration.Instance.ActiveProfile.GCodeGenerator;
-
-        IGCodeGenerator? generator = null;
-
-        if (generatorName == "Grbl") generator = new GrblGenerator();
-        else if (generatorName == "Marlin") generator = new MarlinGenerator();
-        // Add others here
-
-
-        if (generator == null)
-        {
-             // Check plugins
-             generator = _gcodeGenerators.FirstOrDefault(g => g.Name == generatorName);
-        }
-
-        if (generator == null)
-        {
-             // Default
-             generator = new GrblGenerator();
-        }
+        var generator = GetActiveGenerator();
 
         try
         {
@@ -49,26 +41,7 @@ public partial class MainForm
     {
         if (!CheckSafetyBounds(ProjectState.Instance.Objects.ToList())) return;
 
-        string generatorName = AppConfiguration.Instance.ActiveProfile.GCodeGenerator;
-        
-        IGCodeGenerator? generator = null;
-
-        if (generatorName == "Grbl") generator = new GrblGenerator();
-        else if (generatorName == "Marlin") generator = new MarlinGenerator();
-        // Add others here
-
-
-        if (generator == null)
-        {
-             // Check plugins
-             generator = _gcodeGenerators.FirstOrDefault(g => g.Name == generatorName);
-        }
-
-        if (generator == null)
-        {
-             // Default
-             generator = new GrblGenerator();
-        }
+        var generator = GetActiveGenerator();
 
         try
         {

@@ -64,6 +64,10 @@ public partial class WorkbenchControl : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public float OverlayImageOpacity { get; set; } = 0.5f;
 
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool OverlayIsRectified { get; set; } = false;
+
 
     private PointF Snap(PointF p)
     {
@@ -94,12 +98,21 @@ public partial class WorkbenchControl : Control
 
         // Connect to data updates
         ProjectState.Instance.Objects.ListChanged += (s, e) => Invalidate();
+        ToolManager.Instance.ToolChanged += (s, tool) =>
+        {
+            if (tool != ToolType.DrawBezier && _currentBezier != null)
+            {
+                FinalizeBezier();
+            }
+        };
     }
     
     // Fields for Interaction (needed by partials)
     private PointF _currentMouseWorld;
     private bool _isSelecting = false;
     private PointF _moveStartPos; // To calculate total delta for Command
+    private float _accumulatedMoveDx;
+    private float _accumulatedMoveDy;
     private LaserObject? _interactionObject;
     private LaserBezier? _currentBezier; // For multi-step creation
     private bool _isDragging = false; // For creation

@@ -109,7 +109,7 @@ namespace grbl_burn_em.Data.Pdf
                 {
                     lt.FontSize *= scale;
                     // Ensure Size matches scaled FontSize
-                    obj.Size = new SizeF(obj.Size.Width * scale, lt.FontSize); 
+                    obj.Size = new SizeF(obj.Size.Width, lt.FontSize); 
                 }
             }
             

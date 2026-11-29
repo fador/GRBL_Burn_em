@@ -54,7 +54,7 @@ public class AppConfiguration
     public float WorkAreaHeight { get; set; } = 400f;
     public string WorkOrigin { get; set; } = "BottomLeft";
     public float DefaultTravelSpeed { get; set; } = 5000f;
-    public string ToolOnCommand { get; set; } = "M3";
+    public string ToolOnCommand { get; set; } = "M4";
     public string ToolOffCommand { get; set; } = "M5";
     public bool EnablePWM { get; set; } = true;
     public string PwmCommand { get; set; } = "S";
@@ -144,7 +144,7 @@ public class AppConfiguration
                 WorkAreaHeight = config.WorkAreaHeight > 0 ? config.WorkAreaHeight : 400f,
                 WorkOrigin = string.IsNullOrEmpty(config.WorkOrigin) ? "BottomLeft" : config.WorkOrigin,
                 DefaultTravelSpeed = config.DefaultTravelSpeed > 0 ? config.DefaultTravelSpeed : 5000f,
-                ToolOnCommand = string.IsNullOrEmpty(config.ToolOnCommand) ? "M3" : config.ToolOnCommand,
+                ToolOnCommand = string.IsNullOrEmpty(config.ToolOnCommand) ? "M4" : config.ToolOnCommand,
                 ToolOffCommand = string.IsNullOrEmpty(config.ToolOffCommand) ? "M5" : config.ToolOffCommand,
                 EnablePWM = config.EnablePWM,
                 PwmCommand = string.IsNullOrEmpty(config.PwmCommand) ? "S" : config.PwmCommand

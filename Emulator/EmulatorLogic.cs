@@ -33,6 +33,7 @@ public class EmulatorLogic
 
     private CancellationTokenSource? _moveCts;
     private CancellationTokenSource? _jogCts;
+    private bool _laserModeActive = false;
 
     public EmulatorLogic()
     {
@@ -46,7 +47,7 @@ public class EmulatorLogic
 
         if (line == "?")
         {
-            string status = $"<{State}|MPos:{X:F3},{Y:F3},{Z:F3}|FS:{FeedRate:F0},{SpindleSpeed:F0}>";
+            string status = FormattableString.Invariant($"<{State}|MPos:{X:F3},{Y:F3},{Z:F3}|FS:{FeedRate:F0},{SpindleSpeed:F0}>");
             TcpServer.Instance.Send(status + "\r\n");
             return;
         }
@@ -107,7 +108,9 @@ public class EmulatorLogic
 
     private void HandleJog(string line)
     {
+        _moveCts?.Cancel();
         _jogCts?.Cancel();
+        _jogCts?.Dispose();
         _jogCts = new CancellationTokenSource();
         var token = _jogCts.Token;
 
@@ -135,6 +138,7 @@ public class EmulatorLogic
         float tZ = jogAbsolute ? (jz ?? Z) : Z + (jz ?? 0);
 
         LogMessage?.Invoke($"$J: {(jogAbsolute ? "G90" : "G91")} -> {tX:F1},{tY:F1} F{moveSpeed:F0}");
+        TcpServer.Instance.Send("ok\r\n");
 
         _ = Task.Run(async () =>
         {
@@ -160,6 +164,7 @@ public class EmulatorLogic
         TcpServer.Instance.ClearQueue();
 
         State = "Idle";
+        _laserModeActive = false;
         IsLaserOn = false;
         SpindleSpeed = 0;
         IsAbsoluteMode = true;
@@ -179,6 +184,10 @@ public class EmulatorLogic
                     await ProcessGCode(line!);
                     TcpServer.Instance.Send("ok\r\n");
                 }
+                catch (OperationCanceledException)
+                {
+                    // Cancelled via soft reset or new jog; do not emit an error response.
+                }
                 catch (Exception ex)
                 {
                     TcpServer.Instance.Send($"error:{ex.Message}\r\n");
@@ -196,7 +205,7 @@ public class EmulatorLogic
         string[] parts = line.ToUpper().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         float? newX = null, newY = null, newZ = null;
         bool isMove = false, isRapid = false;
-        bool hasM3 = false, hasM4 = false, hasM5 = false;
+        bool hasM3 = false, hasM4 = false, hasM5 = false, hasM30 = false;
 
         var culture = CultureInfo.InvariantCulture;
 
@@ -211,16 +220,17 @@ public class EmulatorLogic
             if (part.StartsWith("Y") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float yv)) newY = yv;
             if (part.StartsWith("Z") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float zv)) newZ = zv;
 
-            if (part == "M3" || part.StartsWith("M3")) hasM3 = true;
-            if (part == "M4" || part.StartsWith("M4")) hasM4 = true;
-            if (part == "M5" || part.StartsWith("M5")) hasM5 = true;
+            if (part == "M3" || part == "M03") hasM3 = true;
+            if (part == "M4" || part == "M04") hasM4 = true;
+            if (part == "M5" || part == "M05") hasM5 = true;
+            if (part == "M30") hasM30 = true;
 
             if (part.StartsWith("S") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float sv)) SpindleSpeed = sv;
             if (part.StartsWith("F") && float.TryParse(part.Substring(1), NumberStyles.Any, culture, out float fv)) FeedRate = fv;
         }
 
-        if (hasM3 || hasM4) IsLaserOn = true;
-        if (hasM5) IsLaserOn = false;
+        if (hasM3 || hasM4) { _laserModeActive = true; IsLaserOn = true; }
+        if (hasM5 || hasM30) { _laserModeActive = false; IsLaserOn = false; if (hasM30) SpindleSpeed = 0; }
 
         if (isMove && (newX.HasValue || newY.HasValue || newZ.HasValue))
         {
@@ -228,10 +238,10 @@ public class EmulatorLogic
             float tY = IsAbsoluteMode ? (newY ?? Y) : Y + (newY ?? 0);
             float tZ = IsAbsoluteMode ? (newZ ?? Z) : Z + (newZ ?? 0);
 
-            if (!isRapid && SpindleSpeed > 0) IsLaserOn = true;
-            else if (!isRapid && SpindleSpeed == 0) IsLaserOn = false;
+            if (!isRapid) IsLaserOn = _laserModeActive && SpindleSpeed > 0;
 
             _moveCts?.Cancel();
+            _moveCts?.Dispose();
             _moveCts = new CancellationTokenSource();
             await MoveToAsync(tX, tY, tZ, isRapid ? 8000 : FeedRate, _moveCts.Token);
         }

@@ -47,7 +47,8 @@ public class SvgExporter
     private float ToSvgX(float wx) => wx - _worldLeft;
     private float ToSvgY(float wy) => _worldTop - wy;
 
-    private static string F(float v) => v.ToString("F3");
+    private static string F(float v) => v.ToString("F3", System.Globalization.CultureInfo.InvariantCulture);
+    private readonly HashSet<string> _addedClipIds = new();
 
     private List<LaserObject> GetRootObjects()
     {
@@ -151,6 +152,10 @@ public class SvgExporter
     {
         var gElem = new XElement(_svgNs + "g",
             new XAttribute("id", group.Name ?? "Group"));
+
+        var transform = GetTransform(group);
+        if (transform != null)
+            gElem.SetAttributeValue("transform", transform);
 
         foreach (var child in group.Children)
             ExportObject(gElem, defs, child);
@@ -362,29 +367,41 @@ public class SvgExporter
             if (maskObj is LaserCircle or LaserRectangle)
             {
                 var clipId = $"clip-{image.MaskId:N}";
-                var clipPath = new XElement(_svgNs + "clipPath",
-                    new XAttribute("id", clipId));
-
-                if (maskObj is LaserCircle c)
+                if (_addedClipIds.Add(clipId))
                 {
-                    float cx = c.Position.X + c.Size.Width / 2f;
-                    float cy = c.Position.Y + c.Size.Height / 2f;
-                    clipPath.Add(new XElement(_svgNs + "ellipse",
-                        new XAttribute("cx", F(ToSvgX(cx))),
-                        new XAttribute("cy", F(ToSvgY(cy))),
-                        new XAttribute("rx", F(c.Size.Width / 2f)),
-                        new XAttribute("ry", F(c.Size.Height / 2f))));
-                }
-                else if (maskObj is LaserRectangle r)
-                {
-                    clipPath.Add(new XElement(_svgNs + "rect",
-                        new XAttribute("x", F(ToSvgX(r.Position.X))),
-                        new XAttribute("y", F(ToSvgY(r.Position.Y + r.Size.Height))),
-                        new XAttribute("width", F(r.Size.Width)),
-                        new XAttribute("height", F(r.Size.Height))));
-                }
+                    var clipPath = new XElement(_svgNs + "clipPath",
+                        new XAttribute("id", clipId));
 
-                defs.Add(clipPath);
+                    XElement? shapeElem = null;
+                    if (maskObj is LaserCircle c)
+                    {
+                        float cx = c.Position.X + c.Size.Width / 2f;
+                        float cy = c.Position.Y + c.Size.Height / 2f;
+                        shapeElem = new XElement(_svgNs + "ellipse",
+                            new XAttribute("cx", F(ToSvgX(cx))),
+                            new XAttribute("cy", F(ToSvgY(cy))),
+                            new XAttribute("rx", F(c.Size.Width / 2f)),
+                            new XAttribute("ry", F(c.Size.Height / 2f)));
+                    }
+                    else if (maskObj is LaserRectangle r)
+                    {
+                        shapeElem = new XElement(_svgNs + "rect",
+                            new XAttribute("x", F(ToSvgX(r.Position.X))),
+                            new XAttribute("y", F(ToSvgY(r.Position.Y + r.Size.Height))),
+                            new XAttribute("width", F(r.Size.Width)),
+                            new XAttribute("height", F(r.Size.Height)));
+                    }
+
+                    if (shapeElem != null)
+                    {
+                        var maskTransform = GetTransform(maskObj);
+                        if (maskTransform != null)
+                            shapeElem.SetAttributeValue("transform", maskTransform);
+                        clipPath.Add(shapeElem);
+                    }
+
+                    defs.Add(clipPath);
+                }
                 elem.SetAttributeValue("clip-path", $"url(#{clipId})");
             }
         }
@@ -402,11 +419,17 @@ public class SvgExporter
 
     private string? GetTransform(LaserObject obj)
     {
-        if (obj is LaserGroup) return null;
         if (Math.Abs(obj.Rotation) < 0.001f) return null;
 
         float rotCx, rotCy;
-        if (obj is LaserText)
+        if (obj is LaserGroup grp)
+        {
+            var b = grp.GetBounds();
+            if (b.IsEmpty) return null;
+            rotCx = b.X + b.Width / 2f;
+            rotCy = b.Y + b.Height / 2f;
+        }
+        else if (obj is LaserText)
         {
             rotCx = obj.Position.X;
             rotCy = obj.Position.Y;

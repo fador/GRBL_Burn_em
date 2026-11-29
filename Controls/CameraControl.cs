@@ -31,14 +31,17 @@ namespace grbl_burn_em.Controls
         private CheckBox _chkMounted = null!;
 
         private long _lastOverlayProcessMs;
+        private bool _isLoadingSettings;
+        private readonly Action<bool> _connectionChangedHandler;
 
         public CameraControl()
         {
             InitializeComponent();
             RefreshDevices();
 
+            _connectionChangedHandler = _ => UpdateEmulatorButtonState();
             CameraManager.Instance.CameraStopped += OnCameraStopped;
-            SerialInterface.Instance.ConnectionStatusChanged += _ => UpdateEmulatorButtonState();
+            SerialInterface.Instance.ConnectionStatusChanged += _connectionChangedHandler;
 
             if (CameraManager.Instance.IsRunning)
             {
@@ -209,6 +212,12 @@ namespace grbl_burn_em.Controls
 
         private void UpdateEmulatorButtonState()
         {
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired)
+            {
+                if (IsHandleCreated) BeginInvoke(new Action(UpdateEmulatorButtonState));
+                return;
+            }
             var connected = SerialInterface.Instance.IsConnected;
             _btnConnectEmu.Text = connected ? "✓ Connected (click to disconnect)" : "Connect Emulator";
             _btnConnectEmu.BackColor = connected ? Color.LightGreen : Color.LightYellow;
@@ -288,6 +297,7 @@ namespace grbl_burn_em.Controls
                     if (store.HasIntrinsics || store.BoardConfig != null || store.HasOffset || store.HasRegistration)
                     {
                         store.Save();
+                        CameraManager.Instance.ReloadCalibration();
                         MessageBox.Show(owner,
                             "Calibration loaded.\n" +
                             (store.BoardConfig != null ? "✓ Board config\n" : "✗ Board config\n") +
@@ -318,29 +328,49 @@ namespace grbl_burn_em.Controls
 
 
 
+        private static decimal ClampNud(NumericUpDown nud, float val)
+        {
+            if (float.IsNaN(val) || float.IsInfinity(val)) return nud.Minimum;
+            decimal d;
+            try { d = (decimal)val; }
+            catch (OverflowException) { d = val < 0 ? nud.Minimum : nud.Maximum; }
+            if (d < nud.Minimum) return nud.Minimum;
+            if (d > nud.Maximum) return nud.Maximum;
+            return d;
+        }
+
         private void LoadSettings()
         {
-            var config = AppConfiguration.Instance;
-            _chkOverlay.Checked = config.ShowCameraOverlay;
-            _trkOpacity.Value = (int)(config.CameraOverlayOpacity * 100);
-            _nudX.Value = (decimal)config.CameraOverlayX;
-            _nudY.Value = (decimal)config.CameraOverlayY;
-            _nudWidth.Value = (decimal)config.CameraOverlayWidth;
-            _nudHeight.Value = (decimal)config.CameraOverlayHeight;
-            _chkMounted.Checked = config.CameraIsMounted;
-            
-            // Select Last Device if available
-            if (!string.IsNullOrEmpty(config.LastCameraDevice))
+            _isLoadingSettings = true;
+            try
             {
-                if (_cmbDevices.Items.Contains(config.LastCameraDevice))
+                var config = AppConfiguration.Instance;
+                _chkOverlay.Checked = config.ShowCameraOverlay;
+                _trkOpacity.Value = Math.Clamp((int)(config.CameraOverlayOpacity * 100), _trkOpacity.Minimum, _trkOpacity.Maximum);
+                _nudX.Value = ClampNud(_nudX, config.CameraOverlayX);
+                _nudY.Value = ClampNud(_nudY, config.CameraOverlayY);
+                _nudWidth.Value = ClampNud(_nudWidth, config.CameraOverlayWidth);
+                _nudHeight.Value = ClampNud(_nudHeight, config.CameraOverlayHeight);
+                _chkMounted.Checked = config.CameraIsMounted;
+                
+                // Select Last Device if available
+                if (!string.IsNullOrEmpty(config.LastCameraDevice))
                 {
-                    _cmbDevices.SelectedItem = config.LastCameraDevice;
+                    if (_cmbDevices.Items.Contains(config.LastCameraDevice))
+                    {
+                        _cmbDevices.SelectedItem = config.LastCameraDevice;
+                    }
                 }
+            }
+            finally
+            {
+                _isLoadingSettings = false;
             }
         }
 
         private void UpdateConfigFromUI()
         {
+            if (_isLoadingSettings) return;
             var config = AppConfiguration.Instance;
             config.ShowCameraOverlay = _chkOverlay.Checked;
             config.CameraOverlayOpacity = _trkOpacity.Value / 100f;
@@ -436,6 +466,7 @@ namespace grbl_burn_em.Controls
                             wb.OverlayImageOpacity = config.CameraOverlayOpacity;
                             wb.OverlayImagePosition = worldPos;
                             wb.OverlayImageSize = worldSize;
+                            wb.OverlayIsRectified = true;
                             wb.Invalidate();
                             old?.Dispose();
                         }
@@ -465,6 +496,7 @@ namespace grbl_burn_em.Controls
                         wb.OverlayImageOpacity = config.CameraOverlayOpacity;
                         wb.OverlayImagePosition = new PointF(config.CameraOverlayX, config.CameraOverlayY);
                         wb.OverlayImageSize = new SizeF(config.CameraOverlayWidth, config.CameraOverlayHeight);
+                        wb.OverlayIsRectified = false;
 
                         wb.Invalidate();
                         old?.Dispose();
@@ -572,6 +604,7 @@ namespace grbl_burn_em.Controls
                 // Unsubscribe to preventing 'zombie' controls from stealing/disposing frames
                 CameraManager.Instance.FrameReceived -= OnFrameReceived;
                 CameraManager.Instance.CameraStopped -= OnCameraStopped;
+                SerialInterface.Instance.ConnectionStatusChanged -= _connectionChangedHandler;
                 
                 // Components dispose (standard)
                 if (components != null)
