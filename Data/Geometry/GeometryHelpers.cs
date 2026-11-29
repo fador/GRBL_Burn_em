@@ -10,19 +10,49 @@ namespace grbl_burn_em.Data.Geometry
 {
     public static class GeometryHelpers
     {
-        public static bool BoundsIntersect(PolygonBounds a, PolygonBounds b)
+        public static bool BoundsIntersect(PolygonBounds a, PolygonBounds b, double eps = 1e-6)
         {
-            return a.MinX < b.MaxX &&
-                   a.MaxX > b.MinX &&
-                   a.MinY < b.MaxY &&
-                   a.MaxY > b.MinY;
+            return a.MinX < b.MaxX - eps &&
+                   a.MaxX > b.MinX + eps &&
+                   a.MinY < b.MaxY - eps &&
+                   a.MaxY > b.MinY + eps;
+        }
+
+        public static bool IsPointOnSegment(PointD p, PointD a, PointD b, double eps = 1e-6)
+        {
+            double dx = b.X - a.X;
+            double dy = b.Y - a.Y;
+            double lenSq = dx * dx + dy * dy;
+            if (lenSq <= eps * eps)
+            {
+                double pdx = p.X - a.X;
+                double pdy = p.Y - a.Y;
+                return pdx * pdx + pdy * pdy <= eps * eps;
+            }
+
+            double t = ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / lenSq;
+            if (t < -eps || t > 1.0 + eps) return false;
+            t = Math.Clamp(t, 0.0, 1.0);
+            double projX = a.X + t * dx;
+            double projY = a.Y + t * dy;
+            double distSq = (p.X - projX) * (p.X - projX) + (p.Y - projY) * (p.Y - projY);
+            return distSq <= eps * eps;
         }
 
         public static bool IsPointInPolygon(PointD point, Polygon polygon)
         {
-            bool inside = false;
             var points = polygon.Points;
             int n = points.Count;
+            if (n < 3) return false;
+
+            // Strict interior check: boundary contact (within 1e-6) is NOT considered inside
+            for (int i = 0; i < n; i++)
+            {
+                if (IsPointOnSegment(point, points[i], points[(i + 1) % n], 1e-6))
+                    return false;
+            }
+
+            bool inside = false;
             for (int i = 0, j = n - 1; i < n; j = i++)
             {
                 double xi = points[i].X, yi = points[i].Y;
@@ -35,20 +65,38 @@ namespace grbl_burn_em.Data.Geometry
             return inside;
         }
 
-        private static bool CCW(PointD a, PointD b, PointD c)
+        private static double Orient(PointD a, PointD b, PointD c)
         {
-            return (c.Y - a.Y) * (b.X - a.X) > (b.Y - a.Y) * (c.X - a.X);
+            return (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
         }
 
         public static bool DoSegmentsIntersect(PointD p1, PointD p2, PointD p3, PointD p4)
         {
-            return (CCW(p1, p3, p4) != CCW(p2, p3, p4)) &&
-                   (CCW(p1, p2, p3) != CCW(p1, p2, p4));
+            // Strict proper intersection test: shared endpoints or collinear touching do not count
+            if (Math.Max(p1.X, p2.X) < Math.Min(p3.X, p4.X) - 1e-9 ||
+                Math.Max(p3.X, p4.X) < Math.Min(p1.X, p2.X) - 1e-9 ||
+                Math.Max(p1.Y, p2.Y) < Math.Min(p3.Y, p4.Y) - 1e-9 ||
+                Math.Max(p3.Y, p4.Y) < Math.Min(p1.Y, p2.Y) - 1e-9)
+                return false;
+
+            const double eps = 1e-7;
+            double lenA = Math.Max(1e-9, Math.Sqrt((p2.X - p1.X) * (p2.X - p1.X) + (p2.Y - p1.Y) * (p2.Y - p1.Y)));
+            double lenB = Math.Max(1e-9, Math.Sqrt((p4.X - p3.X) * (p4.X - p3.X) + (p4.Y - p3.Y) * (p4.Y - p3.Y)));
+            double tolA = eps * lenA;
+            double tolB = eps * lenB;
+
+            double o1 = Orient(p1, p2, p3);
+            double o2 = Orient(p1, p2, p4);
+            double o3 = Orient(p3, p4, p1);
+            double o4 = Orient(p3, p4, p2);
+
+            return ((o1 > tolA && o2 < -tolA) || (o1 < -tolA && o2 > tolA)) &&
+                   ((o3 > tolB && o4 < -tolB) || (o3 < -tolB && o4 > tolB));
         }
 
         public static bool DoPolygonsIntersect(Polygon polyA, Polygon polyB)
         {
-            // 1. Fast Fail: AABB
+            // 1. Fast Fail: AABB (touching at boundary is allowed)
             if (!BoundsIntersect(polyA.Bounds, polyB.Bounds)) return false;
 
             // Composite Check A
@@ -58,10 +106,6 @@ namespace grbl_burn_em.Data.Geometry
                {
                    if (DoPolygonsIntersect(child, polyB)) return true;
                }
-               // Check A (Hull) vs B?
-               // If A has children, does Points represent the Hull? usually.
-               // If Points is just a Hull, we don't need to check it if we checked children?
-               // BUT if Points represents valid geometry too, we should check it.
                if (polyA.Points.Count == 0) return false; // Composite Container only
             }
 
@@ -75,7 +119,98 @@ namespace grbl_burn_em.Data.Geometry
                if (polyB.Points.Count == 0) return false;
             }
 
-            // 2. Vertex inside check (covers containment)
+            // If polyA has holes and polyB fits inside one of A's holes (touching hole boundary allowed), it doesn't intersect A
+            if (polyA.Holes.Count > 0 && polyB.Points.Count > 0)
+            {
+                foreach (var hole in polyA.Holes)
+                {
+                    if (IsPolygonContainedIn(polyB, hole)) return false;
+                }
+            }
+
+            if (polyB.Holes.Count > 0 && polyA.Points.Count > 0)
+            {
+                foreach (var hole in polyB.Holes)
+                {
+                    if (IsPolygonContainedIn(polyA, hole)) return false;
+                }
+            }
+
+            return DoPolygonsEdgesOrVerticesOverlap(polyA, polyB);
+        }
+
+        public static bool IsPointInOrOnPolygon(PointD point, Polygon polygon, double eps = 1e-5)
+        {
+            var points = polygon.Points;
+            int n = points.Count;
+            if (n < 3) return false;
+
+            for (int i = 0; i < n; i++)
+            {
+                if (IsPointOnSegment(point, points[i], points[(i + 1) % n], eps))
+                    return true;
+            }
+
+            bool inside = false;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                double xi = points[i].X, yi = points[i].Y;
+                double xj = points[j].X, yj = points[j].Y;
+
+                bool intersect = ((yi > point.Y) != (yj > point.Y)) &&
+                                 (point.X < (xj - xi) * (point.Y - yi) / (yj - yi) + xi);
+                if (intersect) inside = !inside;
+            }
+            return inside;
+        }
+
+        public static bool IsPolygonContainedIn(Polygon inner, Polygon container, double eps = 1e-4)
+        {
+            if (inner.Points.Count < 3 || container.Points.Count < 3) return false;
+
+            if (inner.Bounds.MinX < container.Bounds.MinX - eps ||
+                inner.Bounds.MaxX > container.Bounds.MaxX + eps ||
+                inner.Bounds.MinY < container.Bounds.MinY - eps ||
+                inner.Bounds.MaxY > container.Bounds.MaxY + eps)
+            {
+                return false;
+            }
+
+            int nIn = inner.Points.Count;
+            for (int i = 0; i < nIn; i++)
+            {
+                var p = inner.Points[i];
+                if (!IsPointInOrOnPolygon(p, container, eps)) return false;
+
+                var mid = new PointD(
+                    0.5 * (p.X + inner.Points[(i + 1) % nIn].X),
+                    0.5 * (p.Y + inner.Points[(i + 1) % nIn].Y));
+                if (!IsPointInOrOnPolygon(mid, container, eps)) return false;
+            }
+
+            int nCon = container.Points.Count;
+            for (int i = 0; i < nCon; i++)
+            {
+                if (IsPointInPolygon(container.Points[i], inner)) return false;
+            }
+
+            for (int i = 0; i < nIn; i++)
+            {
+                var a1 = inner.Points[i];
+                var a2 = inner.Points[(i + 1) % nIn];
+                for (int j = 0; j < nCon; j++)
+                {
+                    if (DoSegmentsIntersect(a1, a2, container.Points[j], container.Points[(j + 1) % nCon]))
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool DoPolygonsEdgesOrVerticesOverlap(Polygon polyA, Polygon polyB)
+        {
+            // Vertex inside check (strictly inside)
             foreach (var p in polyA.Points)
             {
                 if (IsPointInPolygon(p, polyB)) return true;
@@ -85,10 +220,25 @@ namespace grbl_burn_em.Data.Geometry
                 if (IsPointInPolygon(p, polyA)) return true;
             }
 
-            // 3. Edge intersection check
+            // Edge midpoints inside check (handles identical or congruent edge-to-edge overlaps)
             int lenA = polyA.Points.Count;
             int lenB = polyB.Points.Count;
+            for (int i = 0; i < lenA; i++)
+            {
+                var mid = new PointD(
+                    0.5 * (polyA.Points[i].X + polyA.Points[(i + 1) % lenA].X),
+                    0.5 * (polyA.Points[i].Y + polyA.Points[(i + 1) % lenA].Y));
+                if (IsPointInPolygon(mid, polyB)) return true;
+            }
+            for (int j = 0; j < lenB; j++)
+            {
+                var mid = new PointD(
+                    0.5 * (polyB.Points[j].X + polyB.Points[(j + 1) % lenB].X),
+                    0.5 * (polyB.Points[j].Y + polyB.Points[(j + 1) % lenB].Y));
+                if (IsPointInPolygon(mid, polyA)) return true;
+            }
 
+            // Edge proper intersection check
             for (int i = 0; i < lenA; i++)
             {
                 var a1 = polyA.Points[i];
@@ -106,12 +256,56 @@ namespace grbl_burn_em.Data.Geometry
             return false;
         }
 
-        public static bool IsWithinSheet(Polygon poly, double sheetW, double sheetH)
+        public static double DistancePointToSegment(PointD p, PointD a, PointD b)
         {
-             return poly.Bounds.MinX >= 0 &&
-                    poly.Bounds.MinY >= 0 &&
-                    poly.Bounds.MaxX <= sheetW &&
-                    poly.Bounds.MaxY <= sheetH;
+            double dx = b.X - a.X;
+            double dy = b.Y - a.Y;
+            double lenSq = dx * dx + dy * dy;
+            if (lenSq <= 1e-12) return p.DistanceTo(a);
+            double t = Math.Clamp(((p.X - a.X) * dx + (p.Y - a.Y) * dy) / lenSq, 0.0, 1.0);
+            double px = a.X + t * dx;
+            double py = a.Y + t * dy;
+            return Math.Sqrt((p.X - px) * (p.X - px) + (p.Y - py) * (p.Y - py));
+        }
+
+        public static double MinDistanceBetweenPolygons(Polygon polyA, Polygon polyB)
+        {
+            if (DoPolygonsIntersect(polyA, polyB)) return 0.0;
+
+            double minDist = double.MaxValue;
+            int nA = polyA.Points.Count;
+            int nB = polyB.Points.Count;
+            if (nA == 0 || nB == 0) return double.MaxValue;
+
+            for (int i = 0; i < nA; i++)
+            {
+                var p = polyA.Points[i];
+                for (int j = 0; j < nB; j++)
+                {
+                    double d = DistancePointToSegment(p, polyB.Points[j], polyB.Points[(j + 1) % nB]);
+                    if (d < minDist) minDist = d;
+                }
+            }
+
+            for (int j = 0; j < nB; j++)
+            {
+                var p = polyB.Points[j];
+                for (int i = 0; i < nA; i++)
+                {
+                    double d = DistancePointToSegment(p, polyA.Points[i], polyA.Points[(i + 1) % nA]);
+                    if (d < minDist) minDist = d;
+                }
+            }
+
+            return minDist;
+        }
+
+        public static bool IsWithinSheet(Polygon poly, double sheetW, double sheetH, double eps = 1e-5)
+        {
+             return poly.Bounds.MinX >= -eps &&
+                    poly.Bounds.MinY >= -eps &&
+                    poly.Bounds.MaxX <= sheetW + eps &&
+                    poly.Bounds.MaxY <= sheetH + eps;
         }
 
         public static List<PointD> GetConvexHull(List<PointD> points)

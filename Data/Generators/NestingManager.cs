@@ -6,6 +6,7 @@
  */
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Threading;
@@ -21,674 +22,1049 @@ namespace grbl_burn_em.Data.Generators
 
         public event Action<int, int>? ProgressChanged;
         public event Action<string>? LogMessage;
-        public event Action<Polygon>? OnPartPlaced; // For live view
+        public event Action<Polygon>? OnPartPlaced;
+        public event Action<List<Polygon>, double>? OnLayoutImproved;
 
-        // Configuration
-        public double Alpha { get; set; } = 0.15; // Grid coefficient
-        public double Beta { get; set; } = 0.1;   // Shift coefficient
-        public double Theta { get; set; } = 45;   // Rotation step
+        // Legacy grid configuration retained for backwards compatibility
+        public double Alpha { get; set; } = 0.15;
+        public double Beta { get; set; } = 0.1;
+        public double Theta { get; set; } = 45;
         public SizeF SheetSize { get; set; } = new SizeF(800, 600);
 
+        // State-of-the-art NFP + Metaheuristic Configuration
+        public double PartSpacing { get; set; } = 0.0;
+        public double SheetMargin { get; set; } = 0.0;
+        public int OptimizationIterations { get; set; } = 30;
+        public double MaxTimeSeconds { get; set; } = 8.0;
+        public bool AllowNestingInHoles { get; set; } = false;
+
+        // Output Telemetry
+        public double Utilization { get; private set; }
+        public PolygonBounds? LastUsedBounds { get; private set; }
+
         private void Log(string msg) => LogMessage?.Invoke(msg);
-
-        public async Task<List<(LaserObject Obj, PointD NewPos, double Rotation)>> RunNestingAsync(List<LaserObject> objects, CancellationToken token)
-        {
-            var results = new List<(LaserObject, PointD, double)>();
-            
-            // 1. Convert LaserObjects to Polygons
-            var parts = new List<Polygon>();
-            foreach (var obj in objects)
-            {
-                var poly = ConvertToPolygon(obj);
-                if (poly != null)
-                {
-                    parts.Add(poly);
-                }
-                else
-                {
-                    Log($"Skipping object {obj.Name} (Unsupported type or empty)");
-                }
-            }
-
-            if (parts.Count == 0) return results;
-
-            // 2. Sort by Area (Descending)
-            parts.Sort((a, b) => b.Area.CompareTo(a.Area));
-            Log($"Sorted {parts.Count} parts by area.");
-
-            var placedPolygons = new List<Polygon>();
-            int totalParts = parts.Count;
-            int currentPart = 0;
-
-            // 3. Nesting Loop
-            foreach (var part in parts)
-            {
-                if (token.IsCancellationRequested) break;
-                currentPart++;
-                ProgressChanged?.Invoke(currentPart, totalParts);
-
-                Polygon? bestPos = null;
-                bool found = false;
-
-                // Part Metrics
-                double L = part.Radius * 2;
-                double D = Math.Max(5, Alpha * L); // Grid Step
-                double d = Beta * D; // Shift Step
-
-                // Generate Grid
-                // Optimized: Scan from 0,0 outwards
-                var gridPoints = new List<GridPoint>();
-                
-                // Ensure we don't scan outside sheet
-                double maxX = SheetSize.Width - part.Bounds.Width;
-                double maxY = SheetSize.Height - part.Bounds.Height;
-
-                for (double y = 0; y <= Math.Max(0, maxY) + D; y += D)
-                {
-                    for (double x = 0; x <= Math.Max(0, maxX) + D; x += D)
-                    {
-                        // Safe bound check
-                         if (x > SheetSize.Width || y > SheetSize.Height) continue;
-                        gridPoints.Add(new GridPoint(x, y));
-                    }
-                }
-                gridPoints.Sort((a, b) => a.DistSq.CompareTo(b.DistSq));
-
-                Log($"Placing part {currentPart}/{totalParts} (L={L:F1}, D={D:F1})...");
-
-                // Rotations
-                var rotations = new List<double>();
-                double stepTheta = Theta > 0 ? Theta : 90;
-                for (double angle = 0; angle < 360; angle += stepTheta) rotations.Add(angle);
-
-                // Search Grid
-                foreach (var pt in gridPoints)
-                {
-                    if (token.IsCancellationRequested) break;
-                    
-                    // Yield briefly to keep UI responsive if running on UI thread (though Task.Run should handle it)
-                    // if (currentPart % 5 == 0) await Task.Delay(1); 
-
-                    foreach (var angle in rotations)
-                    {
-                        // Create Candidate Polygon
-                        // Reset to 0,0 (remove current world pos offset logic? 
-                        // Our Polygon conversion keeps World Coords.
-                        // We need to Normalize it to 0,0 centroid or TopLeft for rotation?
-                        // JS Logic: translate(-minX, -minY) -> 0,0 top-left aligned.
-                        
-                        var centeredPoly = part.Translate(-part.Bounds.MinX, -part.Bounds.MinY);
-                        // Rotate around 0,0 (which is now Top-Left of the bounding box)
-                        var rotated = centeredPoly.Rotate(angle, new PointD(0, 0));
-                        // Move to grid point
-                        var candidate = rotated.Translate(pt.X, pt.Y);
-
-                        // Check Sheet Bounds
-                        if (!GeometryHelpers.IsWithinSheet(candidate, SheetSize.Width, SheetSize.Height)) continue;
-
-                        // Check Overlap
-                        bool overlaps = false;
-                        foreach (var placed in placedPolygons)
-                        {
-                            if (GeometryHelpers.DoPolygonsIntersect(candidate, placed))
-                            {
-                                overlaps = true;
-                                break;
-                            }
-                        }
-
-                        // Local Move Heuristic
-                        if (overlaps)
-                        {
-                            var shifts = new[] 
-                            { 
-                                new { dx = 0.0, dy = d }, 
-                                new { dx = d, dy = 0.0 },
-                                new { dx = 0.0, dy = -d },
-                                new { dx = -d, dy = 0.0 }
-                            };
-
-                            foreach (var shift in shifts)
-                            {
-                                var shifted = candidate.Translate(shift.dx, shift.dy);
-                                if (!GeometryHelpers.IsWithinSheet(shifted, SheetSize.Width, SheetSize.Height)) continue;
-
-                                bool shiftOverlaps = false;
-                                foreach (var placed in placedPolygons)
-                                {
-                                    if (GeometryHelpers.DoPolygonsIntersect(shifted, placed))
-                                    {
-                                        shiftOverlaps = true;
-                                        break;
-                                    }
-                                }
-
-                                if (!shiftOverlaps)
-                                {
-                                    candidate = shifted;
-                                    overlaps = false;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (!overlaps)
-                        {
-                            bestPos = candidate;
-                            found = true;
-                            goto FoundLabel;
-                        }
-                    }
-                }
-
-                FoundLabel:
-                if (found && bestPos != null)
-                {
-                    placedPolygons.Add(bestPos);
-                    // Match back to object
-                    // We need to return the NEW Position and Rotation for the object.
-                    // The 'candidate' poly is the final state.
-                    // Original Object: Rotation R0, Points P0.
-                    // New State: We applied Translation T1 (to 0,0), Rotation R_new, Translation T2 (to Grid).
-                    // Net Rotation = R_new.
-                    // Net Position: 
-                    // LaserObjects use Top-Left standard? Or Center?
-                    // LaserCircle/Rectangle/Image use Position as Top-Left (mostly).
-                    // LaserPath uses MinX/MinY of points.
-
-                    // We need to pass back the Delta or absolute parameters.
-                    // bestPos.Points is the final world coordinates of vertices.
-                    
-                    // For Path: Just use the points.
-                    // For Primitive (Rect/Circle): We need to deduce Position/Rotation.
-                    // Wait, if we rotated a Rectangle 45deg, it's now a Path essentially, or a Rotated Rectangle.
-                    // LaserRectangle supports Rotation.
-                    // Our 'bestPos' was created by Rotate(angle). 
-                    // So the object's new Rotation should be 'angle' (relative to what? JS reset to 0 then rotated).
-                    // Original part Rotation was ignored in 'ConvertToPolygon' (we baked it in).
-                    // So 'angle' is the absolute rotation.
-                    
-                    // But wait, if we support 'Group', we baked all children transformations into points.
-                    // If we rotate the Group Polygon, we rotate the whole group.
-                    
-                    if (part.Tag is LaserObject tagObj)
-                    {
-                        results.Add((tagObj, bestPos.Points[0], 0)); // Placeholder return, need better logic
-                    }
-                }
-                else
-                {
-                    Log($"Failed to place part {part.Tag}");
-                }
-            }
-            
-            // Refine Results
-            // We have the final Polygons in 'placedPolygons'.
-            // Each Polygon has a Tag linking to LaserObject.
-            // We want to update the LaserObject.
-            
-            // Issue: 
-            // If we have a LaserRectangle at 45 deg. We convert to Polygon (4 points).
-            // We nest it. New Polygon is at some other place, maybe rotated +90 deg.
-            // How do we map back to LaserRectangle Properties (Pos, Rot)?
-            
-            // Solution: 
-            // 1. For Paths: Replace Points with new Polygon Points. Set Rotation = 0.
-            // 2. For Primitives: 
-            //    We tracked the Applied Rotation 'angle'.
-            //    We tracked the Applied Translation.
-            //    But we did (Translate to 0) -> (Rotate) -> (Translate to Grid).
-            //    We can calculate the delta.
-            
-            var finalResults = new List<(LaserObject Obj, PointD NewPos, double Rotation)>();
-            for(int i=0; i<placedPolygons.Count; i++) 
-            {
-               var poly = placedPolygons[i];
-               if (poly.Tag is LaserObject obj)
-               {
-                   // We can't easily reverse-engineer the primitives if we just have points.
-               // But, we know what we did:
-               // We took the polygon (baked), moved its bounds.Min to 0,0, Rotated 'angle', moved to Grid.
-               // So new Rotation = 'angle'.
-               // New Center = ...?
-               
-               // Alternative: Just return the placed Polygon and let integration layer handle it?
-               // Or simpler: Convert everything to LaserPath after nesting?
-               // User might want to keep Rectangles as Rectangles.
-               
-               // Let's store the 'angle' used in the loop?
-               // Or better: The Polygon class doesn't store the transformations.
-               
-               // Let's modify the loop to store the transform data.
-               // But 'placedPolygons' is just List<Polygon>.
-               // I'll assume for V1 we convert everything to Paths? No that's destructive.
-               
-               // Let's Re-do step 4 logic properly.
-            }
-            } // Close for loop
-            
-            // Re-Implementing the return value construction inside the loop
-            // to capture the exact transform.
-            
-            // Actually, let's just use the 'bestPos' polygon to calculate the bounds shift?
-            // If I rotate a rectangle, I change its center.
-            
-            // Hack for V1:
-            // Just return the logic result:
-            // (Obj, FinalPoints)
-            // It's up to the caller to apply it.
-            // If caller is smart, for primitives it can maybe match? 
-            // No, "Convert this QLM...". The JS outputs "packedPolygons" which are just points for drawing.
-            
-            // I will return the List of Placed Polygons (with Tags).
-            // The Caller (UI) will likely just draw them for now.
-            // "Apply" button will commit. 
-            // To commit, if I have a LaserRectangle and I get back a Polygon at 30deg, 
-            // I can set LaserRectangle.Rotation = 30, Position = NewTopLeft?
-            // Yes, if I track what 'angle' I chose.
-            // I need to store the angle in the Polygon or a wrapper.
-             
-            await Task.CompletedTask; // Satisfy async
-            return results; // Logic moved to RunNestingWithTransformAsync below
-        }
 
         public class NestingResult
         {
             public LaserObject OriginalObject { get; set; } = default!;
             public Polygon PlacedPolygon { get; set; } = default!;
-            public double Rotation { get; set; } // Absolute rotation applied
-            public PointD Translation { get; set; } // Shift applied
+            public double Rotation { get; set; }       // Relative CCW rotation (degrees) around Pivot
+            public PointD Pivot { get; set; }          // Original world pivot before rotation
+            public PointD Translation { get; set; }    // World shift applied after rotation
+            public bool IsPlaced { get; set; } = true;
+        }
+
+        private sealed class PartSpec
+        {
+            public int Index { get; init; }
+            public int ShapeId { get; init; }
+            public LaserObject Original { get; init; } = default!;
+            public Polygon SourcePolygon { get; init; } = default!;
+            public PointD OriginalPivot { get; init; }
+            public double MaterialArea { get; init; }
+            public double Perimeter { get; init; }
+            public List<PartVariant> Variants { get; init; } = new List<PartVariant>();
+        }
+
+        private sealed class LayoutEvaluation
+        {
+            public int PlacedCount { get; set; }
+            public double UsedMaxX { get; set; }
+            public double UsedMaxY { get; set; }
+            public double UsedArea { get; set; }
+            public double UsedPerimeter { get; set; }
+            public GravityMode Mode { get; set; }
+            public int[] Order { get; set; } = Array.Empty<int>();
+            public List<PlacedPart> Placed { get; set; } = new List<PlacedPart>();
+            public List<int> UnplacedIndices { get; set; } = new List<int>();
+
+            public bool IsBetterThan(LayoutEvaluation other)
+            {
+                if (PlacedCount != other.PlacedCount)
+                    return PlacedCount > other.PlacedCount;
+
+                if (UsedArea < other.UsedArea - 1e-4) return true;
+                if (UsedArea > other.UsedArea + 1e-4) return false;
+
+                return UsedPerimeter < other.UsedPerimeter - 1e-4;
+            }
         }
 
         public async Task<List<NestingResult>> RunNesting(List<LaserObject> objects, CancellationToken token)
         {
-             var results = new List<NestingResult>();
-             var parts = new List<PolyWrapper>();
+            Utilization = 0;
+            LastUsedBounds = null;
 
-             foreach (var obj in objects)
-             {
-                 var poly = ConvertToPolygon(obj);
-                 if (poly != null)
-                 {
-                     parts.Add(new PolyWrapper { Polygon = poly, Original = obj });
-                 }
-             }
-             
-             parts.Sort((a, b) => b.Polygon.Area.CompareTo(a.Polygon.Area));
-             var placedWrappers = new List<PolyWrapper>();
-             var unplacedWrappers = new List<PolyWrapper>();
-
-             int total = parts.Count;
-             for(int i=0; i<total; i++)
-             {
-                 if (token.IsCancellationRequested) break;
-                 ProgressChanged?.Invoke(i+1, total);
-                 
-                 var wrapper = parts[i];
-                 var part = wrapper.Polygon;
-                 
-                 // Step sizes
-                 double L = part.Radius * 2;
-                 double D = Math.Max(5, Alpha * L);
-                 double d = Beta * D;
-
-                 var gridPoints = GenerateGrid(SheetSize, part.Bounds, D);
-                 
-                 // Rotations
-                 var rotations = new List<double>();
-                 double stepTheta = Theta > 0 ? Theta : 90;
-                 for (double angle = 0; angle < 360; angle += stepTheta) rotations.Add(angle);
-
-                 // Check for "0 degrees" first preference? 
-                 // The sorted gridPoints prioritize distance. 
-                 // We multiply GridPoints x Rotations.
-                 
-                 // Parallel Search
-                 // We want the FIRST valid candidate in the sorted order of (GridPos, Angle).
-                 // Since we want to prioritize Position over Angle (?), or just the combination order.
-                 // gridPoints are sorted by Distance.
-                 // We should iterate GridPoints, then Rotations.
-                 // So the sequence is (G1, R1), (G1, R2)... (G2, R1)...
-                 
-                 var searchSpace = gridPoints.SelectMany(gp => rotations.Select(r => new { Pt = gp, Angle = r }));
-                 
-                 var bestResult = searchSpace
-                     .AsParallel()
-                     .AsOrdered()
-                     .WithCancellation(token)
-                     .Select(candidate => TryPlacePart(candidate.Pt, candidate.Angle, part, placedWrappers, d))
-                     .Where(res => res != null)
-                     .FirstOrDefault();
-
-                 if (bestResult != null)
-                 {
-                     bestResult.OriginalObject = wrapper.Original;
-                     placedWrappers.Add(new PolyWrapper { Polygon = bestResult.PlacedPolygon, Original = wrapper.Original });
-                     OnPartPlaced?.Invoke(bestResult.PlacedPolygon); // Fire live update
-                     results.Add(bestResult);
-                 }
-                 else
-                 {
-                     Log($"Could not place {wrapper.Original.Name}");
-                     unplacedWrappers.Add(wrapper);
-                 }
-                 
-                 // Yield occasionally to keep UI responsive
-                 if (i % 5 == 0) await Task.Delay(1);
-             }
-             
-             // Arrange unplaced objects outside the area
-             if (unplacedWrappers.Count > 0)
-             {
-                 double cursorX = SheetSize.Width + 10; // Start 10 units to the right
-                 double cursorY = 0;
-                 double rowHeight = 0;
-                 
-                 foreach(var wrapper in unplacedWrappers)
-                 {
-                     if (token.IsCancellationRequested) break;
-                     
-                     var poly = wrapper.Polygon; // Original polygon (0 rotation)
-                     
-                     // Move to current cursor
-                     double dx = cursorX - poly.Bounds.MinX;
-                     double dy = cursorY - poly.Bounds.MinY;
-                     
-                     var placed = poly.Translate(dx, dy);
-                     
-                     // Update row height
-                     if (placed.Bounds.Height > rowHeight) rowHeight = placed.Bounds.Height;
-                     
-                     // Add to results
-                     results.Add(new NestingResult
-                     {
-                         OriginalObject = wrapper.Original,
-                         PlacedPolygon = placed,
-                         Rotation = 0,
-                         Translation = new PointD(dx, dy)
-                     });
-                     
-                     // Fire update so user sees them
-                     OnPartPlaced?.Invoke(placed);
-                     
-                     // Advance cursor
-                     cursorX += placed.Bounds.Width + 5; // 5mm gap
-                     
-                     if (cursorX > SheetSize.Width * 2.5)
-                     {
-                         cursorX = SheetSize.Width + 10;
-                         cursorY += rowHeight + 5;
-                         rowHeight = 0;
-                     }
-                 }
-             }
-             
-             return results;
+            return await Task.Run(() => RunNestingCore(objects, token), token);
         }
 
-        private NestingResult? TryPlacePart(GridPoint pt, double angle, Polygon part, List<PolyWrapper> placedWrappers, double d)
+        private List<NestingResult> RunNestingCore(List<LaserObject> objects, CancellationToken token)
         {
-             // Transform:
-             // 1. Center at Origin (Top-Left based on Bounds)
-             var centered = part.Translate(-part.Bounds.MinX, -part.Bounds.MinY);
-             // 2. Rotate
-             var rotated = centered.Rotate(angle, new PointD(0,0));
-             // 3. Move to Grid
-             var candidate = rotated.Translate(pt.X, pt.Y);
-             
-             if (!GeometryHelpers.IsWithinSheet(candidate, SheetSize.Width, SheetSize.Height)) return null;
-             
-             bool overlaps = IsOverlapping(candidate, placedWrappers);
-             if (overlaps)
-             {
-                 var shifts = new[] 
-                 { 
-                     new { dx = 0.0, dy = d }, 
-                     new { dx = d, dy = 0.0 }, 
-                     new { dx = 0.0, dy = -d }, 
-                     new { dx = -d, dy = 0.0 } 
-                 };
-                 
-                 foreach(var s in shifts)
-                 {
-                     var shifted = candidate.Translate(s.dx, s.dy);
-                     if (GeometryHelpers.IsWithinSheet(shifted, SheetSize.Width, SheetSize.Height) &&
-                         !IsOverlapping(shifted, placedWrappers))
-                     {
-                         return new NestingResult 
-                         { 
-                             // We don't have the original object here easily, but we fill it in the caller
-                             // Wait, TryPlacePart needs to return the PlacedPolygon mostly.
-                             PlacedPolygon = shifted,
-                             Rotation = angle
-                         };
-                     }
-                 }
-                 // All shifts failed
-                 return null;
-             }
-             
-             return new NestingResult 
-             { 
-                 PlacedPolygon = candidate,
-                 Rotation = angle
-             };
-        }
+            var results = new List<NestingResult>();
+            if (objects == null || objects.Count == 0) return results;
 
-        private bool IsOverlapping(Polygon candidate, List<PolyWrapper> existing)
-        {
-            foreach(var w in existing)
+            var sw = Stopwatch.StartNew();
+
+            // 1. Convert objects & build PartSpecs with deduplicated ShapeIds and convex decompositions
+            var parts = BuildPartSpecs(objects);
+            if (parts.Count == 0) return results;
+
+            double sheetW = SheetSize.Width;
+            double sheetH = SheetSize.Height;
+            double margin = Math.Max(0.0, SheetMargin);
+            double spacing = Math.Max(0.0, PartSpacing);
+
+            var nfpCache = new NfpCache();
+
+            // 2. Stage 1 & 2: Deterministic Multi-Heuristic Parallel Baseline
+            int totalParts = parts.Count;
+            ProgressChanged?.Invoke(0, 100);
+
+            var initialSeeds = BuildDeterministicSeeds(parts);
+            var evaluatedSeeds = new LayoutEvaluation[initialSeeds.Count];
+
+            Parallel.For(0, initialSeeds.Count, new ParallelOptions
             {
-                if (GeometryHelpers.DoPolygonsIntersect(candidate, w.Polygon)) return true;
+                CancellationToken = token
+            }, idx =>
+            {
+                var (order, mode) = initialSeeds[idx];
+                evaluatedSeeds[idx] = EvaluateSequence(order, mode, parts, sheetW, sheetH, margin, spacing, nfpCache, token);
+            });
+
+            LayoutEvaluation? best = null;
+            foreach (var eval in evaluatedSeeds)
+            {
+                if (eval == null) continue;
+                if (best == null || eval.IsBetterThan(best))
+                    best = eval;
             }
-            return false;
-        }
 
-        // Helper for nudge check compatibility (removed unused d param)
-        private bool CheckOverlap(Polygon candidate, List<PolyWrapper> existing, double d)
-        {
-             // This function signature was a mistake in thought process, ignore.
-             return IsOverlapping(candidate, existing);
-        }
+            if (best == null) return results;
 
-        private List<GridPoint> GenerateGrid(SizeF sheet, PolygonBounds partBounds, double D)
-        {
-            var points = new List<GridPoint>();
-            double maxX = sheet.Width - partBounds.Width;
-            double maxY = sheet.Height - partBounds.Height;
-            
-            for (double y = 0; y <= Math.Max(0, maxY) + D; y += D)
+            NfpEngine.CompactLayout(best.Placed, sheetW, sheetH, margin, spacing, nfpCache);
+            RecomputeMetrics(best, margin);
+            NotifyBestLayout(best, parts, emitPerPart: true);
+            ProgressChanged?.Invoke(35, 100);
+
+            // 3. Stage 3: Genetic Algorithm + Local Search over permutation & gravity mode
+            if (totalParts > 2 && OptimizationIterations > 0 && !token.IsCancellationRequested)
             {
-                for (double x = 0; x <= Math.Max(0, maxX) + D; x += D)
+                best = RunGeneticOptimization(
+                    best,
+                    evaluatedSeeds,
+                    parts,
+                    sheetW,
+                    sheetH,
+                    margin,
+                    spacing,
+                    nfpCache,
+                    sw,
+                    token);
+            }
+
+            NfpEngine.CompactLayout(best.Placed, sheetW, sheetH, margin, spacing, nfpCache);
+            RecomputeMetrics(best, margin);
+            UpdateUtilizationAndBounds(best, parts, margin);
+            NotifyBestLayout(best, parts, emitPerPart: false);
+            ProgressChanged?.Invoke(100, 100);
+
+            // 4. Convert PlacedParts to NestingResults
+            foreach (var placed in best.Placed)
+            {
+                var spec = parts[placed.PartIndex];
+                var worldPoly = placed.Variant.LocalPolygon.Translate(placed.X, placed.Y);
+                var translation = new PointD(placed.X - spec.OriginalPivot.X, placed.Y - spec.OriginalPivot.Y);
+
+                results.Add(new NestingResult
                 {
-                     if (x > sheet.Width || y > sheet.Height) continue;
-                     points.Add(new GridPoint(x, y));
+                    OriginalObject = spec.Original,
+                    PlacedPolygon = worldPoly,
+                    Rotation = placed.Variant.AngleDeg,
+                    Pivot = spec.OriginalPivot,
+                    Translation = translation,
+                    IsPlaced = true
+                });
+            }
+
+            // 5. Arrange any genuinely unplaced objects neatly outside the right side of the sheet
+            if (best.UnplacedIndices.Count > 0)
+            {
+                double cursorX = sheetW + Math.Max(10.0, spacing + 5.0);
+                double cursorY = margin;
+                double rowHeight = 0;
+
+                foreach (int pIdx in best.UnplacedIndices)
+                {
+                    if (token.IsCancellationRequested) break;
+                    var spec = parts[pIdx];
+                    var poly = spec.SourcePolygon;
+
+                    double dx = cursorX - poly.Bounds.MinX;
+                    double dy = cursorY - poly.Bounds.MinY;
+                    var placedPoly = poly.Translate(dx, dy);
+
+                    if (placedPoly.Bounds.Height > rowHeight) rowHeight = placedPoly.Bounds.Height;
+
+                    results.Add(new NestingResult
+                    {
+                        OriginalObject = spec.Original,
+                        PlacedPolygon = placedPoly,
+                        Rotation = 0,
+                        Pivot = spec.OriginalPivot,
+                        Translation = new PointD(dx, dy),
+                        IsPlaced = false
+                    });
+
+                    OnPartPlaced?.Invoke(placedPoly);
+
+                    cursorX += placedPoly.Bounds.Width + Math.Max(5.0, spacing);
+                    if (cursorX > sheetW * 2.5)
+                    {
+                        cursorX = sheetW + Math.Max(10.0, spacing + 5.0);
+                        cursorY += rowHeight + Math.Max(5.0, spacing);
+                        rowHeight = 0;
+                    }
                 }
             }
-            points.Sort((a, b) => a.DistSq.CompareTo(b.DistSq));
-            return points;
+
+            Log($"NFP Nesting complete in {sw.Elapsed.TotalMilliseconds:F0} ms: placed {best.PlacedCount}/{totalParts}, utilization {Utilization:F1}%.");
+            return results;
+        }
+
+        private List<PartSpec> BuildPartSpecs(List<LaserObject> objects)
+        {
+            var rawSpecs = new List<(LaserObject Obj, Polygon Poly, PointD Pivot, Polygon Centered, double Area, double Perim)>();
+            var shapeHashes = new Dictionary<string, int>();
+            var shapeVariantsCache = new Dictionary<int, List<PartVariant>>();
+
+            var rotations = BuildCandidateRotations();
+
+            foreach (var obj in objects)
+            {
+                var poly = ConvertToPolygon(obj);
+                if (poly == null || (poly.Points.Count < 3 && poly.Children.Count == 0))
+                {
+                    Log($"Skipping object {obj.Name} (Unsupported type or empty)");
+                    continue;
+                }
+
+                var b = poly.Bounds;
+                var pivot = new PointD(0.5 * (b.MinX + b.MaxX), 0.5 * (b.MinY + b.MaxY));
+                var centered = poly.Translate(-pivot.X, -pivot.Y);
+
+                double area = ComputeMaterialArea(centered);
+                double perim = ComputePerimeter(centered);
+                rawSpecs.Add((obj, poly, pivot, centered, area, perim));
+            }
+
+            var specs = new List<PartSpec>(rawSpecs.Count);
+            for (int i = 0; i < rawSpecs.Count; i++)
+            {
+                var raw = rawSpecs[i];
+                string shapeKey = ComputeShapeSignature(raw.Centered);
+                if (!shapeHashes.TryGetValue(shapeKey, out int shapeId))
+                {
+                    shapeId = shapeHashes.Count + 1;
+                    shapeHashes[shapeKey] = shapeId;
+                    shapeVariantsCache[shapeId] = BuildVariantsForShape(shapeId, raw.Centered, raw.Area, rotations);
+                }
+
+                specs.Add(new PartSpec
+                {
+                    Index = i,
+                    ShapeId = shapeId,
+                    Original = raw.Obj,
+                    SourcePolygon = raw.Poly,
+                    OriginalPivot = raw.Pivot,
+                    MaterialArea = raw.Area,
+                    Perimeter = raw.Perim,
+                    Variants = shapeVariantsCache[shapeId]
+                });
+            }
+
+            return specs;
+        }
+
+        private List<double> BuildCandidateRotations()
+        {
+            var rotations = new List<double>();
+            double stepTheta = Theta > 0 ? Theta : 90.0;
+            for (double angle = 0; angle < 360.0 - 1e-6; angle += stepTheta)
+            {
+                rotations.Add(angle);
+            }
+            if (rotations.Count == 0) rotations.Add(0.0);
+            return rotations;
+        }
+
+        private static List<PartVariant> BuildVariantsForShape(
+            int shapeId,
+            Polygon centeredPoly,
+            double materialArea,
+            List<double> rotations)
+        {
+            var variants = new List<PartVariant>(rotations.Count);
+            var seenSignatures = new HashSet<string>();
+
+            for (int rIdx = 0; rIdx < rotations.Count; rIdx++)
+            {
+                double angle = rotations[rIdx];
+                var rotated = Math.Abs(angle) < 1e-9 ? centeredPoly : centeredPoly.Rotate(angle, new PointD(0, 0));
+
+                // Deduplicate rotationally equivalent orientations (e.g. square at 90/180/270, circle at any angle)
+                string rotSig = ComputeNormalizedRotationSignature(rotated);
+                if (!seenSignatures.Add(rotSig))
+                    continue;
+
+                var solidPolys = DecomposePolygonTree(rotated);
+                var solidPieces = new List<ConvexPiece>(solidPolys.Count);
+                var negatedPieces = new List<ConvexPiece>(solidPolys.Count);
+
+                foreach (var sp in solidPolys)
+                {
+                    var ccw = PolygonDecomposer.EnsureCCW(sp);
+                    if (ccw.Count < 3) continue;
+                    solidPieces.Add(new ConvexPiece(ccw));
+                    negatedPieces.Add(new ConvexPiece(PolygonDecomposer.NegatePolygon(ccw)));
+                }
+
+                if (solidPieces.Count == 0) continue;
+
+                variants.Add(new PartVariant
+                {
+                    ShapeId = shapeId,
+                    RotationIndex = variants.Count,
+                    AngleDeg = angle,
+                    LocalPolygon = rotated,
+                    SolidPieces = solidPieces,
+                    NegatedPieces = negatedPieces,
+                    MinX = rotated.Bounds.MinX,
+                    MinY = rotated.Bounds.MinY,
+                    MaxX = rotated.Bounds.MaxX,
+                    MaxY = rotated.Bounds.MaxY,
+                    Area = materialArea
+                });
+            }
+
+            return variants;
+        }
+
+        private static List<List<PointD>> DecomposePolygonTree(Polygon poly)
+        {
+            var allPieces = new List<List<PointD>>();
+
+            if (poly.Points.Count >= 3)
+            {
+                List<List<PointD>>? holeLists = null;
+                if (poly.Holes.Count > 0)
+                {
+                    holeLists = new List<List<PointD>>(poly.Holes.Count);
+                    foreach (var h in poly.Holes)
+                    {
+                        if (h.Points.Count >= 3) holeLists.Add(h.Points);
+                    }
+                }
+                allPieces.AddRange(PolygonDecomposer.DecomposeToConvex(poly.Points, holeLists));
+            }
+
+            foreach (var child in poly.Children)
+            {
+                allPieces.AddRange(DecomposePolygonTree(child));
+            }
+
+            return allPieces;
+        }
+
+        private List<(int[] Order, GravityMode Mode)> BuildDeterministicSeeds(List<PartSpec> parts)
+        {
+            int n = parts.Count;
+            var orderByArea = Enumerable.Range(0, n)
+                .OrderByDescending(i => parts[i].MaterialArea)
+                .ThenByDescending(i => Math.Max(parts[i].SourcePolygon.Bounds.Width, parts[i].SourcePolygon.Bounds.Height))
+                .ToArray();
+
+            var orderByMaxDim = Enumerable.Range(0, n)
+                .OrderByDescending(i => Math.Max(parts[i].SourcePolygon.Bounds.Width, parts[i].SourcePolygon.Bounds.Height))
+                .ThenByDescending(i => parts[i].MaterialArea)
+                .ToArray();
+
+            var orderByPerimeter = Enumerable.Range(0, n)
+                .OrderByDescending(i => parts[i].Perimeter)
+                .ThenByDescending(i => parts[i].MaterialArea)
+                .ToArray();
+
+            var orderByBoundsArea = Enumerable.Range(0, n)
+                .OrderByDescending(i => parts[i].SourcePolygon.Bounds.Width * parts[i].SourcePolygon.Bounds.Height)
+                .ToArray();
+
+            var orderByWidth = Enumerable.Range(0, n)
+                .OrderByDescending(i => parts[i].SourcePolygon.Bounds.Width)
+                .ThenByDescending(i => parts[i].SourcePolygon.Bounds.Height)
+                .ToArray();
+
+            var orderByHeight = Enumerable.Range(0, n)
+                .OrderByDescending(i => parts[i].SourcePolygon.Bounds.Height)
+                .ThenByDescending(i => parts[i].SourcePolygon.Bounds.Width)
+                .ToArray();
+
+            return new List<(int[], GravityMode)>
+            {
+                (orderByArea, GravityMode.BoundingBoxArea),
+                (orderByArea, GravityMode.StripLeft),
+                (orderByArea, GravityMode.StripBottom),
+                (orderByArea, GravityMode.CornerHug),
+                (orderByMaxDim, GravityMode.BoundingBoxArea),
+                (orderByPerimeter, GravityMode.BoundingBoxArea),
+                (orderByBoundsArea, GravityMode.CornerHug),
+                (orderByWidth, GravityMode.StripBottom),
+                (orderByHeight, GravityMode.StripLeft)
+            };
+        }
+
+        private LayoutEvaluation RunGeneticOptimization(
+            LayoutEvaluation initialBest,
+            LayoutEvaluation[] initialSeeds,
+            List<PartSpec> parts,
+            double sheetW,
+            double sheetH,
+            double margin,
+            double spacing,
+            NfpCache nfpCache,
+            Stopwatch sw,
+            CancellationToken token)
+        {
+            var best = initialBest;
+            int popSize = Math.Min(18, Math.Max(10, parts.Count + 4));
+            var population = new List<LayoutEvaluation>(popSize);
+
+            foreach (var seed in initialSeeds.Where(s => s != null))
+            {
+                if (population.Count < popSize) population.Add(seed);
+            }
+
+            var rng = new Random(42);
+            var modes = new[] { GravityMode.BoundingBoxArea, GravityMode.StripLeft, GravityMode.StripBottom, GravityMode.CornerHug };
+
+            while (population.Count < popSize && !token.IsCancellationRequested && sw.Elapsed.TotalSeconds < MaxTimeSeconds)
+            {
+                var parent = population[rng.Next(population.Count)];
+                var childOrder = MutateOrder(parent.Order, rng);
+                var childMode = rng.NextDouble() < 0.25 ? modes[rng.Next(modes.Length)] : parent.Mode;
+                var eval = EvaluateSequence(childOrder, childMode, parts, sheetW, sheetH, margin, spacing, nfpCache, token);
+                population.Add(eval);
+                if (eval.IsBetterThan(best))
+                {
+                    NfpEngine.CompactLayout(eval.Placed, sheetW, sheetH, margin, spacing, nfpCache);
+                    RecomputeMetrics(eval, margin);
+                    best = eval;
+                    UpdateUtilizationAndBounds(best, parts, margin);
+                    NotifyBestLayout(best, parts, emitPerPart: false);
+                }
+            }
+
+            double deadlineSec = Math.Max(0.2, MaxTimeSeconds);
+            int maxGens = Math.Max(1, OptimizationIterations);
+            int stagnantGens = 0;
+
+            for (int gen = 0; gen < maxGens; gen++)
+            {
+                if (token.IsCancellationRequested || sw.Elapsed.TotalSeconds >= deadlineSec)
+                    break;
+
+                population.Sort((a, b) => a.IsBetterThan(b) ? -1 : (b.IsBetterThan(a) ? 1 : 0));
+
+                int eliteCount = Math.Max(2, popSize / 4);
+                var nextPop = new List<LayoutEvaluation>(popSize);
+                for (int i = 0; i < eliteCount; i++) nextPop.Add(population[i]);
+
+                var offsprings = new List<(int[] Order, GravityMode Mode)>(popSize - eliteCount);
+                while (offsprings.Count < popSize - eliteCount)
+                {
+                    var p1 = TournamentSelect(population, rng);
+                    var p2 = TournamentSelect(population, rng);
+
+                    int[] childOrder = rng.NextDouble() < 0.7
+                        ? OrderCrossover(p1.Order, p2.Order, rng)
+                        : (int[])p1.Order.Clone();
+
+                    childOrder = MutateOrder(childOrder, rng);
+                    var childMode = rng.NextDouble() < 0.8 ? p1.Mode : modes[rng.Next(modes.Length)];
+                    offsprings.Add((childOrder, childMode));
+                }
+
+                var evaluatedOffspring = new LayoutEvaluation[offsprings.Count];
+                try
+                {
+                    Parallel.For(0, offsprings.Count, new ParallelOptions { CancellationToken = token }, i =>
+                    {
+                        if (sw.Elapsed.TotalSeconds >= deadlineSec) return;
+                        var (ord, m) = offsprings[i];
+                        evaluatedOffspring[i] = EvaluateSequence(ord, m, parts, sheetW, sheetH, margin, spacing, nfpCache, token);
+                    });
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                bool improved = false;
+                foreach (var eval in evaluatedOffspring)
+                {
+                    if (eval == null) continue;
+                    nextPop.Add(eval);
+
+                    // Run full compaction if competitive with best
+                    if (eval.PlacedCount >= best.PlacedCount &&
+                        (eval.IsBetterThan(best) || eval.UsedArea <= best.UsedArea * 1.04))
+                    {
+                        NfpEngine.CompactLayout(eval.Placed, sheetW, sheetH, margin, spacing, nfpCache);
+                        RecomputeMetrics(eval, margin);
+                    }
+
+                    if (eval.IsBetterThan(best))
+                    {
+                        best = eval;
+                        improved = true;
+                        UpdateUtilizationAndBounds(best, parts, margin);
+                        NotifyBestLayout(best, parts, emitPerPart: false);
+                    }
+                }
+
+                while (nextPop.Count < popSize && nextPop.Count > 0)
+                {
+                    nextPop.Add(nextPop[0]);
+                }
+                population = nextPop;
+
+                if (improved) stagnantGens = 0;
+                else stagnantGens++;
+
+                int pct = 35 + (int)(60.0 * (gen + 1) / maxGens);
+                ProgressChanged?.Invoke(Math.Min(95, pct), 100);
+
+                if (stagnantGens >= 8 && best.PlacedCount == parts.Count)
+                    break;
+            }
+
+            return best;
+        }
+
+        private static LayoutEvaluation TournamentSelect(List<LayoutEvaluation> pop, Random rng)
+        {
+            var a = pop[rng.Next(pop.Count)];
+            var b = pop[rng.Next(pop.Count)];
+            return a.IsBetterThan(b) ? a : b;
+        }
+
+        private static int[] OrderCrossover(int[] p1, int[] p2, Random rng)
+        {
+            int n = p1.Length;
+            if (n <= 2) return (int[])p1.Clone();
+
+            int a = rng.Next(n);
+            int b = rng.Next(n);
+            if (a > b) (a, b) = (b, a);
+
+            var child = new int[n];
+            Array.Fill(child, -1);
+            var used = new HashSet<int>();
+
+            for (int i = a; i <= b; i++)
+            {
+                child[i] = p1[i];
+                used.Add(p1[i]);
+            }
+
+            int writeIdx = (b + 1) % n;
+            for (int k = 0; k < n; k++)
+            {
+                int val = p2[(b + 1 + k) % n];
+                if (!used.Contains(val))
+                {
+                    child[writeIdx] = val;
+                    writeIdx = (writeIdx + 1) % n;
+                }
+            }
+            return child;
+        }
+
+        private static int[] MutateOrder(int[] order, Random rng)
+        {
+            var res = (int[])order.Clone();
+            int n = res.Length;
+            if (n < 2) return res;
+
+            double r = rng.NextDouble();
+            if (r < 0.45)
+            {
+                // Swap two elements
+                int i = rng.Next(n);
+                int j = rng.Next(n);
+                (res[i], res[j]) = (res[j], res[i]);
+            }
+            else if (r < 0.8)
+            {
+                // Move one element to another position
+                int from = rng.Next(n);
+                int to = rng.Next(n);
+                if (from != to)
+                {
+                    int val = res[from];
+                    if (from < to)
+                    {
+                        Array.Copy(res, from + 1, res, from, to - from);
+                    }
+                    else
+                    {
+                        Array.Copy(res, to, res, to + 1, from - to);
+                    }
+                    res[to] = val;
+                }
+            }
+            else
+            {
+                // Reverse a subsegment
+                int a = rng.Next(n);
+                int b = rng.Next(n);
+                if (a > b) (a, b) = (b, a);
+                Array.Reverse(res, a, b - a + 1);
+            }
+
+            return res;
+        }
+
+        private static LayoutEvaluation EvaluateSequence(
+            int[] order,
+            GravityMode mode,
+            List<PartSpec> parts,
+            double sheetW,
+            double sheetH,
+            double margin,
+            double spacing,
+            NfpCache cache,
+            CancellationToken token)
+        {
+            var placed = new List<PlacedPart>(order.Length);
+            var unplaced = new List<int>();
+            double curMaxX = margin;
+            double curMaxY = margin;
+
+            foreach (int pIdx in order)
+            {
+                if (token.IsCancellationRequested) break;
+                var spec = parts[pIdx];
+
+                PartVariant? bestVariant = null;
+                double bestX = 0, bestY = 0;
+                double bestScore = double.MaxValue;
+                double bestAngleTie = double.MaxValue;
+
+                foreach (var variant in spec.Variants)
+                {
+                    if (NfpEngine.TryFindBestPlacement(
+                        variant, placed, sheetW, sheetH, margin, spacing,
+                        mode, curMaxX, curMaxY, cache,
+                        out double px, out double py, out double score))
+                    {
+                        double angleTie = Math.Abs(variant.AngleDeg % 90.0) < 1e-6 ? 0.0 : 1.0;
+                        if (bestVariant == null ||
+                            score < bestScore - 1e-6 ||
+                            (Math.Abs(score - bestScore) <= 1e-6 && angleTie < bestAngleTie))
+                        {
+                            bestVariant = variant;
+                            bestX = px;
+                            bestY = py;
+                            bestScore = score;
+                            bestAngleTie = angleTie;
+                        }
+                    }
+                }
+
+                if (bestVariant != null)
+                {
+                    placed.Add(new PlacedPart
+                    {
+                        Variant = bestVariant,
+                        X = bestX,
+                        Y = bestY,
+                        PartIndex = pIdx
+                    });
+
+                    double right = bestX + bestVariant.MaxX;
+                    double top = bestY + bestVariant.MaxY;
+                    if (right > curMaxX) curMaxX = right;
+                    if (top > curMaxY) curMaxY = top;
+                }
+                else
+                {
+                    unplaced.Add(pIdx);
+                }
+            }
+
+            var eval = new LayoutEvaluation
+            {
+                PlacedCount = placed.Count,
+                Mode = mode,
+                Order = order,
+                Placed = placed,
+                UnplacedIndices = unplaced
+            };
+            RecomputeMetrics(eval, margin);
+            return eval;
+        }
+
+        private static void RecomputeMetrics(LayoutEvaluation eval, double margin)
+        {
+            if (eval.Placed.Count == 0)
+            {
+                eval.UsedMaxX = margin;
+                eval.UsedMaxY = margin;
+                eval.UsedArea = 0;
+                eval.UsedPerimeter = 0;
+                eval.PlacedCount = 0;
+                return;
+            }
+
+            double minX = double.MaxValue, minY = double.MaxValue;
+            double maxX = double.MinValue, maxY = double.MinValue;
+
+            foreach (var p in eval.Placed)
+            {
+                double x0 = p.X + p.Variant.MinX;
+                double y0 = p.Y + p.Variant.MinY;
+                double x1 = p.X + p.Variant.MaxX;
+                double y1 = p.Y + p.Variant.MaxY;
+                if (x0 < minX) minX = x0;
+                if (y0 < minY) minY = y0;
+                if (x1 > maxX) maxX = x1;
+                if (y1 > maxY) maxY = y1;
+            }
+
+            double w = Math.Max(0, maxX - minX);
+            double h = Math.Max(0, maxY - minY);
+            eval.PlacedCount = eval.Placed.Count;
+            eval.UsedMaxX = maxX;
+            eval.UsedMaxY = maxY;
+            eval.UsedArea = w * h;
+            eval.UsedPerimeter = w + h;
+        }
+
+        private void UpdateUtilizationAndBounds(LayoutEvaluation best, List<PartSpec> parts, double margin)
+        {
+            if (best.Placed.Count == 0)
+            {
+                Utilization = 0;
+                LastUsedBounds = null;
+                return;
+            }
+
+            double minX = double.MaxValue, minY = double.MaxValue;
+            double maxX = double.MinValue, maxY = double.MinValue;
+            double totalPartArea = 0;
+
+            foreach (var p in best.Placed)
+            {
+                double x0 = p.X + p.Variant.MinX;
+                double y0 = p.Y + p.Variant.MinY;
+                double x1 = p.X + p.Variant.MaxX;
+                double y1 = p.Y + p.Variant.MaxY;
+                if (x0 < minX) minX = x0;
+                if (y0 < minY) minY = y0;
+                if (x1 > maxX) maxX = x1;
+                if (y1 > maxY) maxY = y1;
+                totalPartArea += parts[p.PartIndex].MaterialArea;
+            }
+
+            LastUsedBounds = new PolygonBounds(minX, minY, maxX, maxY);
+            double boxArea = LastUsedBounds.Width * LastUsedBounds.Height;
+            Utilization = boxArea > 1e-9 ? Math.Min(100.0, 100.0 * totalPartArea / boxArea) : 0.0;
+        }
+
+        private void NotifyBestLayout(LayoutEvaluation best, List<PartSpec> parts, bool emitPerPart)
+        {
+            if (OnLayoutImproved == null && (!emitPerPart || OnPartPlaced == null))
+                return;
+
+            var polys = new List<Polygon>(best.Placed.Count);
+            foreach (var p in best.Placed)
+            {
+                var wp = p.Variant.LocalPolygon.Translate(p.X, p.Y);
+                polys.Add(wp);
+                if (emitPerPart)
+                    OnPartPlaced?.Invoke(wp);
+            }
+
+            OnLayoutImproved?.Invoke(polys, Utilization);
+        }
+
+        private static double ComputeMaterialArea(Polygon poly)
+        {
+            double area = poly.Area;
+            foreach (var h in poly.Holes) area = Math.Max(0, area - h.Area);
+            foreach (var c in poly.Children) area += ComputeMaterialArea(c);
+            return area;
+        }
+
+        private static double ComputePerimeter(Polygon poly)
+        {
+            double p = 0;
+            int n = poly.Points.Count;
+            for (int i = 0; i < n; i++) p += poly.Points[i].DistanceTo(poly.Points[(i + 1) % n]);
+            foreach (var c in poly.Children) p += ComputePerimeter(c);
+            return p;
+        }
+
+        private static string ComputeShapeSignature(Polygon centeredPoly)
+        {
+            var pts = CollectAllPointsForSignature(centeredPoly);
+            return string.Join(";", pts.Select(p => $"{p.X:F2},{p.Y:F2}"));
+        }
+
+        private static string ComputeNormalizedRotationSignature(Polygon rotatedPoly)
+        {
+            double minX = rotatedPoly.Bounds.MinX;
+            double minY = rotatedPoly.Bounds.MinY;
+            var shifted = rotatedPoly.Points
+                .Select(p => $"{Math.Round(p.X - minX, 2):F2},{Math.Round(p.Y - minY, 2):F2}")
+                .ToArray();
+
+            string outerSig = CanonicalCyclicJoin(shifted);
+            if (rotatedPoly.Children.Count == 0 && rotatedPoly.Holes.Count == 0)
+                return outerSig;
+
+            var childSigs = rotatedPoly.Children
+                .Select(c =>
+                {
+                    var cs = c.Points.Select(p => $"{Math.Round(p.X - minX, 2):F2},{Math.Round(p.Y - minY, 2):F2}").ToArray();
+                    return CanonicalCyclicJoin(cs);
+                })
+                .OrderBy(s => s, StringComparer.Ordinal);
+
+            var holeSigs = rotatedPoly.Holes
+                .Select(h =>
+                {
+                    var hs = h.Points.Select(p => $"{Math.Round(p.X - minX, 2):F2},{Math.Round(p.Y - minY, 2):F2}").ToArray();
+                    return CanonicalCyclicJoin(hs);
+                })
+                .OrderBy(s => s, StringComparer.Ordinal);
+
+            return $"{outerSig}|C:{string.Join("/", childSigs)}|H:{string.Join("/", holeSigs)}";
+        }
+
+        private static string CanonicalCyclicJoin(string[] tokens)
+        {
+            int n = tokens.Length;
+            if (n == 0) return string.Empty;
+            if (n == 1) return tokens[0];
+
+            int bestStart = 0;
+            for (int start = 1; start < n; start++)
+            {
+                for (int offset = 0; offset < n; offset++)
+                {
+                    int cmp = string.CompareOrdinal(tokens[(start + offset) % n], tokens[(bestStart + offset) % n]);
+                    if (cmp < 0)
+                    {
+                        bestStart = start;
+                        break;
+                    }
+                    if (cmp > 0) break;
+                }
+            }
+
+            var ordered = new string[n];
+            for (int i = 0; i < n; i++) ordered[i] = tokens[(bestStart + i) % n];
+            return string.Join(";", ordered);
+        }
+
+        private static List<PointD> CollectAllPointsForSignature(Polygon poly)
+        {
+            var pts = new List<PointD>(poly.Points);
+            foreach (var h in poly.Holes) pts.AddRange(h.Points);
+            foreach (var c in poly.Children) pts.AddRange(CollectAllPointsForSignature(c));
+            return pts;
         }
 
         private Polygon? ConvertToPolygon(LaserObject obj)
         {
+            if (obj == null) return null;
+
             var points = new List<PointD>();
 
-            // Bake current rotation/position into points
             if (obj is LaserPath path)
             {
-                // LaserPath stores Points relative to Position? 
-                // LaserPath.Draw: Translates to Position+Center, Rotates, Translates back.
-                // Wait, LaserPath.Points are usually raw coordinates if imported from Svg?
-                // Let's check LaserPath.Draw again.
-                // Draw: Translate(cx, cy), Rotate(Rot), Translate(-cx, -cy), DrawLines(Points).
-                // So Points are in "World Space" but rotated around Center.
-                // Actually if Rotation=0, Points are drawn as is. 
-                // If Rotation!=0, they are rotated around Center.
-                
-                // We need the Absolute World Coordinates of the vertices.
-                
                 using var mat = new System.Drawing.Drawing2D.Matrix();
                 float cx = obj.Position.X + obj.Size.Width / 2f;
                 float cy = obj.Position.Y + obj.Size.Height / 2f;
                 mat.RotateAt(obj.Rotation, new PointF(cx, cy));
-                
+
                 var pts = path.Points.ToArray();
                 if (pts.Length > 0)
                 {
                     mat.TransformPoints(pts);
-                    foreach(var p in pts) points.Add(new PointD(p.X, p.Y));
+                    foreach (var p in pts) points.Add(new PointD(p.X, p.Y));
+                }
+            }
+            else if (obj is LaserBezier bez)
+            {
+                if (bez.Points.Count < 4) return null;
+
+                var bakedCtrl = bez.Points.ToArray();
+                if (Math.Abs(bez.Rotation) > 1e-6f)
+                {
+                    using var mat = new System.Drawing.Drawing2D.Matrix();
+                    float cx = bez.Position.X + bez.Size.Width / 2f;
+                    float cy = bez.Position.Y + bez.Size.Height / 2f;
+                    mat.RotateAt(bez.Rotation, new PointF(cx, cy));
+                    mat.TransformPoints(bakedCtrl);
+                }
+
+                const int stepsPerSpan = 12;
+                int spanCount = (bakedCtrl.Length - 1) / 3;
+                for (int s = 0; s < spanCount; s++)
+                {
+                    var p0 = bakedCtrl[s * 3];
+                    var p1 = bakedCtrl[s * 3 + 1];
+                    var p2 = bakedCtrl[s * 3 + 2];
+                    var p3 = bakedCtrl[s * 3 + 3];
+
+                    int startStep = s == 0 ? 0 : 1;
+                    for (int k = startStep; k <= stepsPerSpan; k++)
+                    {
+                        double t = k / (double)stepsPerSpan;
+                        double u = 1.0 - t;
+                        double x = u * u * u * p0.X + 3 * u * u * t * p1.X + 3 * u * t * t * p2.X + t * t * t * p3.X;
+                        double y = u * u * u * p0.Y + 3 * u * u * t * p1.Y + 3 * u * t * t * p2.Y + t * t * t * p3.Y;
+                        points.Add(new PointD(x, y));
+                    }
                 }
             }
             else if (obj is LaserRectangle rect)
             {
-                // 4 Corners
                 float x = rect.Position.X;
                 float y = rect.Position.Y;
                 float w = rect.Size.Width;
                 float h = rect.Size.Height;
-                
-                var corners = new PointF[] {
+
+                var corners = new PointF[]
+                {
                     new PointF(x, y),
                     new PointF(x + w, y),
                     new PointF(x + w, y + h),
                     new PointF(x, y + h)
                 };
-                
+
                 using var mat = new System.Drawing.Drawing2D.Matrix();
                 float cx = x + w / 2f;
                 float cy = y + h / 2f;
                 mat.RotateAt(rect.Rotation, new PointF(cx, cy));
                 mat.TransformPoints(corners);
-                
-                foreach(var p in corners) points.Add(new PointD(p.X, p.Y));
+
+                foreach (var p in corners) points.Add(new PointD(p.X, p.Y));
             }
             else if (obj is LaserCircle circ)
             {
-                // Approximate with 32 segments
-                int segs = 32;
+                const int segs = 32;
                 float rx = circ.Size.Width / 2f;
                 float ry = circ.Size.Height / 2f;
                 float cx = circ.Position.X + rx;
                 float cy = circ.Position.Y + ry;
-                
-                // Rotation affects the ellipse axis
+
                 using var mat = new System.Drawing.Drawing2D.Matrix();
                 mat.RotateAt(circ.Rotation, new PointF(cx, cy));
-                
+
                 var polyPts = new PointF[segs];
-                for(int i=0; i<segs; i++)
+                for (int i = 0; i < segs; i++)
                 {
                     double ang = i * 2 * Math.PI / segs;
                     polyPts[i] = new PointF(
                         cx + rx * (float)Math.Cos(ang),
-                        cy + ry * (float)Math.Sin(ang)
-                    );
+                        cy + ry * (float)Math.Sin(ang));
                 }
                 mat.TransformPoints(polyPts);
-                foreach(var p in polyPts) points.Add(new PointD(p.X, p.Y));
+                foreach (var p in polyPts) points.Add(new PointD(p.X, p.Y));
             }
             else if (obj is LaserGroup group)
             {
-               // Container-First Approach
-               var allChildren = new List<Polygon>();
-               using var identity = new System.Drawing.Drawing2D.Matrix();
-               CollectPolygons(group, identity, allChildren);
-               
-               if (allChildren.Count == 0) return null;
-               
-               // 1. Sort by Area Descending to find the "Container" (Base Object)
-               allChildren.Sort((a, b) => b.Area.CompareTo(a.Area));
-               
-               var primary = allChildren[0];
-               var keptChildren = new List<Polygon>();
-               
-               // 2. Filter remaining objects
-               for (int i = 1; i < allChildren.Count; i++)
-               {
-                   var candidate = allChildren[i];
-                   // If candidate is inside the Primary, strictly ignore it (it's a hole/detail)
-                   // If it's outside, it's a disjoint part of the group, so keep it.
-                   if (!GeometryHelpers.IsPolygonInside(candidate, primary))
-                   {
-                        // Check redundancy against already kept children? 
-                        // For now, simple primary check is sufficient for "Base Object" request.
+                var allChildren = new List<Polygon>();
+                using var identity = new System.Drawing.Drawing2D.Matrix();
+                CollectPolygons(group, identity, allChildren);
+
+                if (allChildren.Count == 0) return null;
+
+                allChildren.Sort((a, b) => b.Area.CompareTo(a.Area));
+
+                var primary = allChildren[0];
+                var keptChildren = new List<Polygon>();
+                var keptHoles = new List<Polygon>();
+
+                for (int i = 1; i < allChildren.Count; i++)
+                {
+                    var candidate = allChildren[i];
+                    if (!GeometryHelpers.IsPolygonInside(candidate, primary))
+                    {
                         keptChildren.Add(candidate);
-                   }
-               }
-               
-               // 3. Construct Result
-               // We reuse 'primary' as the main polygon representing the group
-               primary.Children.AddRange(keptChildren);
-               primary.Tag = obj; // IMPORTANT: Link back to the GROUP, not the child part
-               
-               if (keptChildren.Count > 0) primary.RecomputeBounds();
-               
-               return primary;
+                    }
+                    else if (AllowNestingInHoles && candidate.Points.Count >= 3 && candidate.Area > 1e-2)
+                    {
+                        keptHoles.Add(candidate);
+                    }
+                }
+
+                primary.Children.AddRange(keptChildren);
+                if (keptHoles.Count > 0) primary.Holes.AddRange(keptHoles);
+                primary.Tag = obj;
+
+                if (keptChildren.Count > 0) primary.RecomputeBounds();
+                return primary;
             }
-            // Add return null for unsupported types or check logic
-            else if (obj == null) return null;
             else
             {
-               // Image or Text -> treat as Box
                 float x = obj.Position.X;
                 float y = obj.Position.Y;
                 float w = obj.Size.Width;
                 float h = obj.Size.Height;
-                 var corners = new PointF[] {
+                var corners = new PointF[]
+                {
                     new PointF(x, y),
                     new PointF(x + w, y),
                     new PointF(x + w, y + h),
                     new PointF(x, y + h)
                 };
-                
+
                 using var mat = new System.Drawing.Drawing2D.Matrix();
                 float cx = x + w / 2f;
                 float cy = y + h / 2f;
                 mat.RotateAt(obj.Rotation, new PointF(cx, cy));
                 mat.TransformPoints(corners);
-                 foreach(var p in corners) points.Add(new PointD(p.X, p.Y));
+                foreach (var p in corners) points.Add(new PointD(p.X, p.Y));
             }
 
-            return points.Count > 2 ? new Polygon(points) { Tag = obj } : null;
+            var cleaned = PolygonDecomposer.CleanPolygon(points);
+            return cleaned.Count > 2 ? new Polygon(cleaned) { Tag = obj } : null;
         }
 
         private void CollectPolygons(LaserObject obj, System.Drawing.Drawing2D.Matrix parentMat, List<Polygon> collector)
         {
             if (obj is LaserGroup group)
             {
-                 var children = group.Rotation != 0
-                     ? (IEnumerable<LaserObject>)LaserGroup.CreateRotatedChildren(group)
-                     : group.Children;
-                 foreach(var child in children)
-                 {
-                     CollectPolygons(child, parentMat, collector);
-                 }
+                var children = group.Rotation != 0
+                    ? (IEnumerable<LaserObject>)LaserGroup.CreateRotatedChildren(group)
+                    : group.Children;
+                foreach (var child in children)
+                {
+                    CollectPolygons(child, parentMat, collector);
+                }
             }
             else
             {
-                // Convert simple object
                 var poly = ConvertToPolygon(obj);
-                if (poly != null && poly.Points.Count > 2) 
+                if (poly != null && poly.Points.Count > 2)
                 {
                     collector.Add(poly);
                 }
             }
-        }
-
-        private struct GridPoint
-        {
-            public double X, Y, DistSq;
-            public GridPoint(double x, double y)
-            {
-                X = x; Y = y;
-                DistSq = x * x + y * y; // From 0,0
-            }
-        }
-        
-        private class PolyWrapper
-        {
-            public Polygon Polygon { get; set; } = default!;
-            public LaserObject Original { get; set; } = default!;
         }
     }
 }

@@ -34,6 +34,7 @@ namespace grbl_burn_em.Data.Geometry
         public double Radius { get; private set; }
         
         public List<Polygon> Children { get; set; } = new List<Polygon>();
+        public List<Polygon> Holes { get; set; } = new List<Polygon>();
         
         // Optional ID/Tag to link back to original object
         public object? Tag { get; set; }
@@ -153,6 +154,10 @@ namespace grbl_burn_em.Data.Geometry
             {
                 poly.Children.Add(child.Translate(dx, dy));
             }
+            foreach (var hole in Holes)
+            {
+                poly.Holes.Add(hole.Translate(dx, dy));
+            }
             if(Children.Count > 0) poly.RecomputeBounds();
             
             return poly;
@@ -181,6 +186,10 @@ namespace grbl_burn_em.Data.Geometry
             foreach(var child in Children)
             {
                 poly.Children.Add(child.Rotate(angleDeg, org));
+            }
+            foreach (var hole in Holes)
+            {
+                poly.Holes.Add(hole.Rotate(angleDeg, org));
             }
             if(Children.Count > 0) poly.RecomputeBounds();
             
