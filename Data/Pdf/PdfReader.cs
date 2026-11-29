@@ -25,6 +25,7 @@ namespace grbl_burn_em.Data.Pdf
         }
 
         private Dictionary<int, XRefEntry> _xrefTable = new Dictionary<int, XRefEntry>();
+        private readonly HashSet<int> _seenXrefIds = new HashSet<int>();
         private PdfDictionary _trailer = null!; // Initialized in Initialize()
         
         public List<string> Warnings { get; } = new List<string>();
@@ -123,11 +124,11 @@ namespace grbl_burn_em.Data.Pdf
                             // Each entry is 20 bytes: "nnnnnnnnnn ggggg n \r\n"
                              var offsetObj = _tokenizer.ReadNextObject() as PdfNumber;
                              var genObj = _tokenizer.ReadNextObject() as PdfNumber;
-                             var typeObj = _tokenizer.ReadNextObject() as PdfKeyword; // 'n' or 'f'
+                             var typeObj = _tokenizer.ReadNextObject() as PdfKeyword; int objId = (int)startId.IntValue + i; bool isFresh = typeObj != null && _seenXrefIds.Add(objId);
                              
-                             if (offsetObj != null && typeObj != null && typeObj.Keyword == "n")
+                             if (isFresh && offsetObj != null && typeObj!.Keyword == "n")
                              {
-                                 _xrefTable[(int)startId.IntValue + i] = new XRefEntry 
+                                 _xrefTable[objId] = new XRefEntry 
                                  { 
                                      Offset = (long)offsetObj.IntValue, 
                                      IsCompressed = false 
@@ -166,7 +167,7 @@ namespace grbl_burn_em.Data.Pdf
 
                 if (dict.ContainsKey("Prev"))
                 {
-                    var prev = dict.Get("Prev") as PdfNumber;
+                    var prev = Resolve(dict.Get("Prev")) as PdfNumber;
                     if (prev != null) ParseXref((long)prev.IntValue);
                 }
             }
@@ -207,7 +208,7 @@ namespace grbl_burn_em.Data.Pdf
                                 
                                 if (dict.ContainsKey("Prev"))
                                 {
-                                    var prev = dict.Get("Prev") as PdfNumber;
+                                    var prev = Resolve(dict.Get("Prev")) as PdfNumber;
                                     if (prev != null) ParseXref((long)prev.IntValue);
                                 }
                                 return;
@@ -323,7 +324,7 @@ namespace grbl_burn_em.Data.Pdf
                 
                 // Interpret Type
                 // First field is Type. If W[0] is 0, default type is 1.
-                int type = widths[0] == 0 ? 1 : (int)fields[0];
+                int type = widths[0] == 0 ? 1 : (int)fields[0]; if (!_seenXrefIds.Add(objId)) continue;
                 
                 switch(type)
                 {
@@ -529,11 +530,11 @@ namespace grbl_burn_em.Data.Pdf
             {
                 for(int i=0; i<fa.Items.Count; i++)
                 {
-                    if (fa.Items[i] is PdfName subn) 
+                    if (Resolve(fa.Items[i]) is PdfName subn) 
                     {
                         filters.Add(subn.Name);
                         // Parms matches array index
-                        if (parmsObj is PdfArray pa && i < pa.Items.Count && pa.Items[i] is PdfDictionary pd)
+                        if (parmsObj is PdfArray pa && i < pa.Items.Count && Resolve(pa.Items[i]) is PdfDictionary pd)
                             decodeParms.Add(pd);
                         else
                             decodeParms.Add(null);
@@ -554,7 +555,10 @@ namespace grbl_burn_em.Data.Pdf
                 else
                 {
                     // Unsupported filter
-                    Warnings.Add($"Unsupported stream filter: {f}");
+                    if (f == "ASCIIHexDecode") data = AsciiHexDecode(data);
+                    else if (f == "ASCII85Decode") data = Ascii85Decode(data);
+                    else if (f == "DCTDecode" || f == "JPXDecode") break;
+                    else Warnings.Add($"Unsupported stream filter: {f}");
                     Console.WriteLine($"Warning: Unsupported filter {f}");
                 }
             }
@@ -563,6 +567,68 @@ namespace grbl_burn_em.Data.Pdf
                  Warnings.Add($"DecodeStream produced 0 bytes. Filters: {string.Join(",", filters)}.");
             }
             return data;
+        }
+
+        private byte[] AsciiHexDecode(byte[] data)
+        {
+            var output = new List<byte>(data.Length / 2);
+            int highNibble = -1;
+            foreach (byte b in data)
+            {
+                char c = (char)b;
+                if (c == '>') break;
+                if (char.IsWhiteSpace(c)) continue;
+                int v = c >= '0' && c <= '9' ? c - '0'
+                      : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                      : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                if (v < 0) continue;
+                if (highNibble < 0) highNibble = v;
+                else { output.Add((byte)((highNibble << 4) | v)); highNibble = -1; }
+            }
+            if (highNibble >= 0) output.Add((byte)(highNibble << 4));
+            return output.ToArray();
+        }
+
+        private byte[] Ascii85Decode(byte[] data)
+        {
+            var output = new List<byte>();
+            uint tuple = 0;
+            int count = 0;
+            for (int i = 0; i < data.Length; i++)
+            {
+                char c = (char)data[i];
+                if (char.IsWhiteSpace(c)) continue;
+                if (c == '~')
+                {
+                    if (i + 1 < data.Length && data[i + 1] == '>') break;
+                }
+                if (c == 'z' && count == 0)
+                {
+                    output.Add(0); output.Add(0); output.Add(0); output.Add(0);
+                    continue;
+                }
+                if (c < '!' || c > 'u') continue;
+                tuple = tuple * 85u + (uint)(c - '!');
+                count++;
+                if (count == 5)
+                {
+                    output.Add((byte)(tuple >> 24));
+                    output.Add((byte)(tuple >> 16));
+                    output.Add((byte)(tuple >> 8));
+                    output.Add((byte)tuple);
+                    tuple = 0;
+                    count = 0;
+                }
+            }
+            if (count > 1)
+            {
+                for (int k = count; k < 5; k++) tuple = tuple * 85u + 84u;
+                for (int k = 0; k < count - 1; k++)
+                {
+                    output.Add((byte)(tuple >> (24 - k * 8)));
+                }
+            }
+            return output.ToArray();
         }
 
         private byte[] ApplyPredictor(byte[] data, PdfDictionary parms)
@@ -789,7 +855,42 @@ namespace grbl_burn_em.Data.Pdf
              return list;
         }
 
-        private void CollectPages(PdfDictionary pagesDict, List<PdfObject> acc)
+        private void ApplyInheritedPageAttributes(PdfDictionary pageDict, PdfObject? inheritedMediaBox, PdfObject? inheritedCropBox, PdfDictionary? inheritedResources, PdfObject? inheritedRotate)
+        {
+            if (!pageDict.ContainsKey("MediaBox") && inheritedMediaBox != null) pageDict.Add("MediaBox", inheritedMediaBox);
+            if (!pageDict.ContainsKey("CropBox") && inheritedCropBox != null) pageDict.Add("CropBox", inheritedCropBox);
+            if (!pageDict.ContainsKey("Rotate") && inheritedRotate != null) pageDict.Add("Rotate", inheritedRotate);
+            var mergedRes = MergeResourceDictionaries(inheritedResources, Resolve(pageDict.Get("Resources")) as PdfDictionary);
+            if (mergedRes != null) pageDict.Entries["Resources"] = mergedRes;
+        }
+
+        private PdfDictionary? MergeResourceDictionaries(PdfDictionary? parent, PdfDictionary? child)
+        {
+            if (parent == null) return child;
+            if (child == null) return parent;
+            var merged = new PdfDictionary();
+            foreach (var kvp in parent.Entries) merged.Add(kvp.Key, kvp.Value);
+            foreach (var kvp in child.Entries)
+            {
+                if (merged.Entries.TryGetValue(kvp.Key, out var existingRaw))
+                {
+                    var existingDict = Resolve(existingRaw) as PdfDictionary;
+                    var childSubDict = Resolve(kvp.Value) as PdfDictionary;
+                    if (existingDict != null && childSubDict != null)
+                    {
+                        var subMerged = new PdfDictionary();
+                        foreach (var s in existingDict.Entries) subMerged.Add(s.Key, s.Value);
+                        foreach (var s in childSubDict.Entries) subMerged.Entries[s.Key] = s.Value;
+                        merged.Entries[kvp.Key] = subMerged;
+                        continue;
+                    }
+                }
+                merged.Entries[kvp.Key] = kvp.Value;
+            }
+            return merged;
+        }
+
+        private void CollectPages(PdfDictionary pagesDict, List<PdfObject> acc, PdfObject? inheritedMediaBox = null, PdfObject? inheritedCropBox = null, PdfDictionary? inheritedResources = null, PdfObject? inheritedRotate = null)
         {
              var type = Resolve(pagesDict.Get("Type")) as PdfName;
              if (type == null) 
@@ -800,6 +901,7 @@ namespace grbl_burn_em.Data.Pdf
              
              if (type.Name == "Page")
              {
+                 ApplyInheritedPageAttributes(pagesDict, inheritedMediaBox, inheritedCropBox, inheritedResources, inheritedRotate);
                  acc.Add(pagesDict);
                  return;
              }
@@ -811,7 +913,8 @@ namespace grbl_burn_em.Data.Pdf
                      foreach(var kidRef in kids.Items)
                      {
                          var kid = Resolve(kidRef) as PdfDictionary;
-                         if (kid != null) CollectPages(kid, acc);
+                         var curMediaBox = pagesDict.Get("MediaBox") ?? inheritedMediaBox; var curCropBox = pagesDict.Get("CropBox") ?? inheritedCropBox; var curRotate = pagesDict.Get("Rotate") ?? inheritedRotate; var curResources = MergeResourceDictionaries(inheritedResources, Resolve(pagesDict.Get("Resources")) as PdfDictionary);
+                         if (kid != null) CollectPages(kid, acc, curMediaBox, curCropBox, curResources, curRotate);
                          else Warnings.Add("Failed to resolve Page Kid.");
                      }
                  }

@@ -176,20 +176,24 @@ namespace grbl_burn_em.Data.Pdf
             return c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%';
         }
 
+        private bool IsHexDigit(char c) => (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+
         private PdfObject ReadName()
         {
             _pos++; // Skip '/'
+            var nameBytes = new List<byte>();
             int start = _pos;
             while (_pos < _len)
             {
                 byte b = _data[_pos];
                 char c = (char)b;
                 if (IsWhitespace(b) || IsDelimiter(c)) break;
-                // Handle #xx ? Not critical for basic implementation but good to have
+                if (b == '#' && _pos + 2 < _len && IsHexDigit((char)_data[_pos + 1]) && IsHexDigit((char)_data[_pos + 2])) { nameBytes.Add((byte)((GetHexVal((char)_data[_pos + 1]) << 4) | GetHexVal((char)_data[_pos + 2]))); _pos += 3; continue; }
+                nameBytes.Add(b);
                 // Basic: characters
                 _pos++;
             }
-            string name = Encoding.UTF8.GetString(_data, start, _pos - start);
+            string name = Encoding.UTF8.GetString(nameBytes.ToArray());
             return new PdfName(name);
         }
 
@@ -216,6 +220,14 @@ namespace grbl_burn_em.Data.Pdf
                     else if (next == '(') buffer.Add((byte)'(');
                     else if (next == ')') buffer.Add((byte)')');
                     else if (next == '\\') buffer.Add((byte)'\\');
+                    else if (next == '\r')
+                    {
+                        if (_pos < _len && _data[_pos] == '\n') _pos++;
+                    }
+                    else if (next == '\n')
+                    {
+                        // Line continuation: emit nothing
+                    }
                     else if (IsDigit((char)next))
                     {
                          // Octal \ddd

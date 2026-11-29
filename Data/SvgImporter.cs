@@ -9,13 +9,12 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
-using System.IO;
-
-using System.Runtime.Versioning;
 
 namespace grbl_burn_em.Data;
 
@@ -26,11 +25,77 @@ namespace grbl_burn_em.Data;
 public class SvgImporter
 {
     private static readonly Regex FuncRegex = new Regex(@"(\w+)\s*\(([^)]+)\)", RegexOptions.Compiled);
+    private static readonly Regex CssCommentRegex = new Regex(@"/\*.*?\*/", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex CssRuleRegex = new Regex(@"([^{}]+)\{([^{}]*)\}", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex ColorRgbaRegex = new Regex(@"^(rgba?|hsla?)\s*\(([^)]+)\)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> NonRenderedTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "defs", "clippath", "mask", "pattern", "marker", "symbol",
+        "metadata", "title", "desc", "style", "filter",
+        "lineargradient", "radialgradient", "script"
+    };
+
+    private sealed class SvgCssRule
+    {
+        public string? Tag { get; init; }
+        public string? ClassName { get; init; }
+        public string? Id { get; init; }
+        public int Specificity { get; init; }
+        public int SourceOrder { get; init; }
+        public Dictionary<string, (string Value, bool Important)> Declarations { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private sealed class SvgStyleContext
+    {
+        public string Fill { get; set; } = "black";
+        public string Stroke { get; set; } = "none";
+        public float Opacity { get; set; } = 1.0f; // Effective multiplicative opacity down tree
+        public float FillOpacity { get; set; } = 1.0f;
+        public float StrokeOpacity { get; set; } = 1.0f;
+        public float StrokeWidth { get; set; } = 1.0f;
+        public string Visibility { get; set; } = "visible";
+        public string FontSize { get; set; } = "12";
+        public string FontFamily { get; set; } = "Arial";
+        public string FontWeight { get; set; } = "normal";
+        public string FontStyle { get; set; } = "normal";
+        public string TextAnchor { get; set; } = "start";
+        public Region? ClipRegion { get; set; }
+
+        public SvgStyleContext Clone()
+        {
+            return new SvgStyleContext
+            {
+                Fill = Fill,
+                Stroke = Stroke,
+                Opacity = Opacity,
+                FillOpacity = FillOpacity,
+                StrokeOpacity = StrokeOpacity,
+                StrokeWidth = StrokeWidth,
+                Visibility = Visibility,
+                FontSize = FontSize,
+                FontFamily = FontFamily,
+                FontWeight = FontWeight,
+                FontStyle = FontStyle,
+                TextAnchor = TextAnchor,
+                ClipRegion = ClipRegion?.Clone()
+            };
+        }
+    }
+
+    private sealed class SvgImportContext
+    {
+        public XDocument Document { get; init; } = default!;
+        public string? BaseDirectory { get; init; }
+        public List<SvgCssRule> CssRules { get; init; } = new();
+        public Dictionary<string, XElement> IdLookup { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<string> ActiveUseIds { get; init; } = new(StringComparer.Ordinal);
+    }
 
     public static List<LaserObject> Import(string filePath)
     {
         var laserObjects = new List<LaserObject>();
-        
+
         try
         {
             var settings = new XmlReaderSettings
@@ -43,14 +108,10 @@ public class SvgImporter
             var svg = xml.Root;
             if (svg == null || svg.Name.LocalName != "svg") return laserObjects;
 
-            // Parse document dimensions to establish coordinate system
-            // Parse document dimensions to establish coordinate system
-            // ParseDimension returns Pixels (96 DPI) for units like mm/cm/in/pt.
-            // We want the internal system to be in Millimeters (Target Units).
             float pxToMm = 25.4f / 96.0f;
             float width = ParseDimension(svg.Attribute("width")?.Value, 0) * pxToMm;
             float height = ParseDimension(svg.Attribute("height")?.Value, 0) * pxToMm;
-            
+
             var viewBoxAttr = svg.Attribute("viewBox");
             float vx = 0, vy = 0, vw = 0, vh = 0;
             bool hasViewBox = false;
@@ -69,36 +130,35 @@ public class SvgImporter
                 }
             }
 
-            // Default fallback if nothing specified (rare)
             if (height == 0) height = 1000;
             if (width == 0) width = (hasViewBox && vw > 0) ? vw : 1000;
 
-            // Prepare Global Transform
-            // 1. ViewBox Transform (if applicable): Map ViewBox to (0,0)-(width,height)
-            // 2. Laser Flip: Map (0,0)-(width,height) Y-Down to Y-Up
-            
-            using var globalTransform = new Matrix(); // Identity
+            using var globalTransform = new Matrix();
 
             if (hasViewBox && vw > 0 && vh > 0)
             {
-                // Translate SVG content so ViewBox top-left (vx, vy) is at (0,0)
                 globalTransform.Translate(-vx, -vy);
-                // Scale so ViewBox size (vw, vh) matches Document size (width, height)
                 globalTransform.Scale(width / vw, height / vh, MatrixOrder.Append);
             }
             else
             {
-                // No ViewBox: coordinate system is pixels (96 DPI).
-                // Scale to Millimeters.
                 globalTransform.Scale(pxToMm, pxToMm, MatrixOrder.Append);
             }
 
             // Laser coordinate system flip: Y-Up vs SVG Y-Down
-            // Transform: Scale(1, -1) then Translate(0, height)
             globalTransform.Scale(1, -1, MatrixOrder.Append);
             globalTransform.Translate(0, height, MatrixOrder.Append);
 
-            ParseElement(svg, laserObjects, globalTransform);
+            var ctx = new SvgImportContext
+            {
+                Document = xml,
+                BaseDirectory = Path.GetDirectoryName(Path.GetFullPath(filePath)),
+                CssRules = ParseStylesheets(xml),
+                IdLookup = BuildIdLookup(xml)
+            };
+
+            var rootStyle = new SvgStyleContext();
+            ParseElement(svg, laserObjects, globalTransform, rootStyle, ctx, isRootSvg: true, depth: 0);
         }
         catch (Exception ex)
         {
@@ -108,9 +168,418 @@ public class SvgImporter
         return laserObjects;
     }
 
-    private static void ParseElement(XElement elem, List<LaserObject> list, Matrix parentTransform)
+    private static Dictionary<string, XElement> BuildIdLookup(XDocument doc)
     {
-        // Handle transforms
+        var map = new Dictionary<string, XElement>(StringComparer.Ordinal);
+        foreach (var e in doc.Descendants())
+        {
+            var id = e.Attribute("id")?.Value;
+            if (!string.IsNullOrEmpty(id) && !map.ContainsKey(id))
+            {
+                map[id] = e;
+            }
+        }
+        return map;
+    }
+
+    private static List<SvgCssRule> ParseStylesheets(XDocument doc)
+    {
+        var rules = new List<SvgCssRule>();
+        int order = 0;
+
+        foreach (var styleElem in doc.Descendants().Where(e => e.Name.LocalName.Equals("style", StringComparison.OrdinalIgnoreCase)))
+        {
+            string rawCss = CssCommentRegex.Replace(styleElem.Value ?? string.Empty, string.Empty);
+            foreach (Match m in CssRuleRegex.Matches(rawCss))
+            {
+                string selectorList = m.Groups[1].Value;
+                string body = m.Groups[2].Value;
+                var decls = ParseStyleDeclarations(body);
+                if (decls.Count == 0) continue;
+
+                foreach (var rawSel in selectorList.Split(','))
+                {
+                    string sel = rawSel.Trim();
+                    if (string.IsNullOrEmpty(sel) || sel.StartsWith("@")) continue;
+
+                    // If descendant/child combinators appear, match on the rightmost simple selector
+                    var parts = sel.Split(new[] { ' ', '>', '+', '~' }, StringSplitOptions.RemoveEmptyEntries);
+                    string simple = parts.Length > 0 ? parts[^1].Trim() : sel;
+
+                    // Strip pseudo-classes like :hover if any
+                    int colonIdx = simple.IndexOf(':');
+                    if (colonIdx > 0) simple = simple.Substring(0, colonIdx);
+
+                    var rule = ParseSimpleSelector(simple, decls, order++);
+                    if (rule != null) rules.Add(rule);
+                }
+            }
+        }
+        return rules;
+    }
+
+    private static SvgCssRule? ParseSimpleSelector(string sel, Dictionary<string, (string Value, bool Important)> decls, int order)
+    {
+        if (string.IsNullOrEmpty(sel)) return null;
+
+        string? id = null;
+        string? cls = null;
+        string? tag = null;
+        int ids = 0, classes = 0, tags = 0;
+
+        string work = sel;
+        int hashIdx = work.IndexOf('#');
+        if (hashIdx >= 0)
+        {
+            int dotAfterHash = work.IndexOf('.', hashIdx);
+            id = dotAfterHash > hashIdx ? work.Substring(hashIdx + 1, dotAfterHash - hashIdx - 1) : work.Substring(hashIdx + 1);
+            ids = 1;
+            work = work.Remove(hashIdx, (dotAfterHash > hashIdx ? dotAfterHash - hashIdx : work.Length - hashIdx));
+        }
+
+        int dotIdx = work.IndexOf('.');
+        if (dotIdx >= 0)
+        {
+            cls = work.Substring(dotIdx + 1);
+            classes = 1;
+            work = work.Substring(0, dotIdx);
+        }
+
+        if (!string.IsNullOrEmpty(work) && work != "*")
+        {
+            tag = work;
+            tags = 1;
+        }
+
+        if (id == null && cls == null && tag == null && work != "*")
+            return null;
+
+        return new SvgCssRule
+        {
+            Tag = tag,
+            ClassName = cls,
+            Id = id,
+            Specificity = ids * 10000 + classes * 100 + tags,
+            SourceOrder = order,
+            Declarations = decls
+        };
+    }
+
+    private static Dictionary<string, (string Value, bool Important)> ParseStyleDeclarations(string? styleStr)
+    {
+        var dict = new Dictionary<string, (string Value, bool Important)>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(styleStr)) return dict;
+
+        foreach (var part in styleStr.Split(';'))
+        {
+            int colon = part.IndexOf(':');
+            if (colon <= 0) continue;
+
+            string key = part.Substring(0, colon).Trim();
+            string val = part.Substring(colon + 1).Trim();
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(val)) continue;
+
+            bool important = false;
+            if (val.EndsWith("!important", StringComparison.OrdinalIgnoreCase))
+            {
+                important = true;
+                val = val.Substring(0, val.Length - "!important".Length).Trim();
+            }
+
+            if (!dict.TryGetValue(key, out var existing) || important || !existing.Important)
+            {
+                dict[key] = (val, important);
+            }
+        }
+        return dict;
+    }
+
+    private static Dictionary<string, string> ResolveElementProperties(XElement elem, SvgImportContext ctx)
+    {
+        var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var importantProps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1. Lowest priority: Presentation XML attributes
+        foreach (var attr in elem.Attributes())
+        {
+            string attrName = attr.Name.LocalName;
+            if (!attrName.Equals("style", StringComparison.OrdinalIgnoreCase) &&
+                !attrName.Equals("transform", StringComparison.OrdinalIgnoreCase))
+            {
+                props[attrName] = attr.Value.Trim();
+            }
+        }
+
+        // 2. Medium priority: Matching <style> CSS rules (sorted by specificity ascending, then sourceOrder ascending)
+        if (ctx.CssRules.Count > 0)
+        {
+            string elemTag = elem.Name.LocalName;
+            string? elemId = elem.Attribute("id")?.Value;
+            string? classAttr = elem.Attribute("class")?.Value;
+            HashSet<string>? elemClasses = null;
+            if (!string.IsNullOrWhiteSpace(classAttr))
+            {
+                elemClasses = new HashSet<string>(
+                    classAttr.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries),
+                    StringComparer.Ordinal);
+            }
+
+            var matched = ctx.CssRules
+                .Where(r =>
+                    (r.Tag == null || r.Tag.Equals(elemTag, StringComparison.OrdinalIgnoreCase)) &&
+                    (r.Id == null || (!string.IsNullOrEmpty(elemId) && r.Id.Equals(elemId, StringComparison.Ordinal))) &&
+                    (r.ClassName == null || (elemClasses != null && elemClasses.Contains(r.ClassName))))
+                .OrderBy(r => r.Specificity)
+                .ThenBy(r => r.SourceOrder);
+
+            foreach (var rule in matched)
+            {
+                foreach (var kvp in rule.Declarations)
+                {
+                    if (kvp.Value.Important || !importantProps.Contains(kvp.Key))
+                    {
+                        props[kvp.Key] = kvp.Value.Value;
+                        if (kvp.Value.Important) importantProps.Add(kvp.Key);
+                    }
+                }
+            }
+        }
+
+        // 3. Highest priority: Inline style="..."
+        var inlineDecls = ParseStyleDeclarations(elem.Attribute("style")?.Value);
+        foreach (var kvp in inlineDecls)
+        {
+            if (kvp.Value.Important || !importantProps.Contains(kvp.Key))
+            {
+                props[kvp.Key] = kvp.Value.Value;
+                if (kvp.Value.Important) importantProps.Add(kvp.Key);
+            }
+        }
+
+        return props;
+    }
+
+    private static SvgStyleContext BuildChildStyle(
+        XElement elem,
+        SvgStyleContext parent,
+        Dictionary<string, string> resolvedProps,
+        Matrix worldTransform,
+        SvgImportContext ctx,
+        out bool displayNone,
+        out bool clipEmpty)
+    {
+        displayNone = resolvedProps.TryGetValue("display", out var disp) &&
+                      disp.Equals("none", StringComparison.OrdinalIgnoreCase);
+        clipEmpty = false;
+
+        var style = parent.Clone();
+
+        // Inheritable properties override parent if explicitly set (and != "inherit")
+        if (resolvedProps.TryGetValue("fill", out var fill) && !fill.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.Fill = fill;
+
+        if (resolvedProps.TryGetValue("stroke", out var stroke) && !stroke.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.Stroke = stroke;
+
+        if (resolvedProps.TryGetValue("fill-opacity", out var fo) && !fo.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.FillOpacity = ParseOpacity(fo, style.FillOpacity);
+
+        if (resolvedProps.TryGetValue("stroke-opacity", out var so) && !so.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.StrokeOpacity = ParseOpacity(so, style.StrokeOpacity);
+
+        if (resolvedProps.TryGetValue("stroke-width", out var sw) && !sw.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.StrokeWidth = Math.Max(0f, ParseDimension(sw, style.StrokeWidth));
+
+        if (resolvedProps.TryGetValue("visibility", out var vis) && !vis.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.Visibility = vis.ToLowerInvariant();
+
+        if (resolvedProps.TryGetValue("font-size", out var fs) && !fs.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.FontSize = fs;
+
+        if (resolvedProps.TryGetValue("font-family", out var ff) && !ff.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.FontFamily = ff;
+
+        if (resolvedProps.TryGetValue("font-weight", out var fw) && !fw.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.FontWeight = fw;
+
+        if (resolvedProps.TryGetValue("font-style", out var fst) && !fst.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.FontStyle = fst;
+
+        if (resolvedProps.TryGetValue("text-anchor", out var ta) && !ta.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+            style.TextAnchor = ta;
+
+        // Opacity multiplies down the render tree (not reset on child)
+        if (resolvedProps.TryGetValue("opacity", out var op) && !op.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+        {
+            style.Opacity = Math.Clamp(style.Opacity * ParseOpacity(op, 1.0f), 0f, 1f);
+        }
+
+        // Handle clip-path="url(#id)"
+        if (resolvedProps.TryGetValue("clip-path", out var clipAttr) &&
+            !clipAttr.Equals("none", StringComparison.OrdinalIgnoreCase) &&
+            !clipAttr.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+        {
+            var clipGp = BuildClipPathGeometry(clipAttr, worldTransform, ctx);
+            if (clipGp == null)
+            {
+                clipEmpty = true;
+            }
+            else
+            {
+                using (clipGp)
+                {
+                    var cb = clipGp.GetBounds();
+                    if (cb.Width <= 0.0005f || cb.Height <= 0.0005f)
+                    {
+                        clipEmpty = true;
+                    }
+                    else
+                    {
+                        if (style.ClipRegion == null)
+                            style.ClipRegion = new Region(clipGp);
+                        else
+                            style.ClipRegion.Intersect(clipGp);
+                    }
+                }
+            }
+        }
+
+        return style;
+    }
+
+    private static GraphicsPath? BuildClipPathGeometry(string clipAttr, Matrix worldTransform, SvgImportContext ctx)
+    {
+        int hashIdx = clipAttr.IndexOf('#');
+        if (hashIdx < 0) return null;
+
+        int endIdx = clipAttr.IndexOf(')', hashIdx);
+        string id = (endIdx > hashIdx ? clipAttr.Substring(hashIdx + 1, endIdx - hashIdx - 1) : clipAttr.Substring(hashIdx + 1))
+            .Trim('"', '\'', ' ');
+
+        if (!ctx.IdLookup.TryGetValue(id, out var clipElem))
+            return null;
+
+        using var clipMat = worldTransform.Clone();
+        var clipTransformAttr = clipElem.Attribute("transform")?.Value;
+        if (!string.IsNullOrWhiteSpace(clipTransformAttr))
+        {
+            using var lm = ParseTransform(clipTransformAttr);
+            clipMat.Multiply(lm);
+        }
+
+        var combined = new GraphicsPath();
+        foreach (var child in clipElem.Elements())
+        {
+            using var childMat = clipMat.Clone();
+            var childT = child.Attribute("transform")?.Value;
+            if (!string.IsNullOrWhiteSpace(childT))
+            {
+                using var lm = ParseTransform(childT);
+                childMat.Multiply(lm);
+            }
+
+            using var childGp = BuildShapeGraphicsPath(child);
+            if (childGp != null && childGp.PointCount > 0)
+            {
+                childGp.Transform(childMat);
+                combined.AddPath(childGp, false);
+            }
+        }
+
+        if (combined.PointCount == 0)
+        {
+            combined.Dispose();
+            return null;
+        }
+        return combined;
+    }
+
+    private static float ParseOpacity(string? val, float def)
+    {
+        if (string.IsNullOrWhiteSpace(val)) return def;
+        string t = val.Trim();
+        if (t.EndsWith("%"))
+        {
+            if (float.TryParse(t.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out float pct))
+                return Math.Clamp(pct / 100f, 0f, 1f);
+            return def;
+        }
+        if (float.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out float v))
+            return Math.Clamp(v, 0f, 1f);
+        return def;
+    }
+
+    private static bool IsPaintTransparent(string? paint)
+    {
+        if (string.IsNullOrWhiteSpace(paint)) return false;
+        string p = paint.Trim().ToLowerInvariant();
+        if (p == "none" || p == "transparent") return true;
+
+        // 8-digit hex #rrggbbaa or 4-digit #rgba
+        if (p.StartsWith("#"))
+        {
+            if (p.Length == 9 && int.TryParse(p.Substring(7, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int a8))
+                return a8 <= 1;
+            if (p.Length == 5 && int.TryParse(p.Substring(4, 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int a4))
+                return a4 == 0;
+            return false;
+        }
+
+        var m = ColorRgbaRegex.Match(p);
+        if (m.Success)
+        {
+            var args = m.Groups[2].Value.Split(new[] { ',', ' ', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if ((m.Groups[1].Value.Equals("rgba", StringComparison.OrdinalIgnoreCase) ||
+                 m.Groups[1].Value.Equals("hsla", StringComparison.OrdinalIgnoreCase) ||
+                 args.Length == 4) && args.Length >= 4)
+            {
+                float alpha = ParseOpacity(args[3], 1f);
+                return alpha <= 0.001f;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasVisiblePaint(SvgStyleContext style)
+    {
+        if (style.Opacity <= 0.001f) return false;
+
+        bool hasFill = !IsPaintTransparent(style.Fill) && (style.FillOpacity * style.Opacity) > 0.001f;
+        bool hasStroke = !IsPaintTransparent(style.Stroke) &&
+                         (style.StrokeOpacity * style.Opacity) > 0.001f &&
+                         style.StrokeWidth > 0f;
+
+        return hasFill || hasStroke;
+    }
+
+    private static bool IsElementClippedOut(Region? clipRegion, RectangleF bounds)
+    {
+        if (clipRegion == null) return false;
+        // Inflate slightly so exact 0-width / 0-height lines (horizontal/vertical segments) still hit-test against Region
+        var testRect = bounds;
+        if (testRect.Width < 0.01f) testRect.Inflate(0.01f, 0f);
+        if (testRect.Height < 0.01f) testRect.Inflate(0f, 0.01f);
+        return !clipRegion.IsVisible(testRect);
+    }
+
+    private static void ParseElement(
+        XElement elem,
+        List<LaserObject> list,
+        Matrix parentTransform,
+        SvgStyleContext parentStyle,
+        SvgImportContext ctx,
+        bool isRootSvg = false,
+        bool allowTemplateContainer = false,
+        int depth = 0)
+    {
+        if (depth > 32) return;
+
+        string name = elem.Name.LocalName.ToLowerInvariant();
+
+        // Skip non-rendered container definitions unless instantiated via <use>
+        if (!allowTemplateContainer && NonRenderedTags.Contains(name))
+            return;
+
         using var currentTransform = parentTransform.Clone();
         var transformAttr = elem.Attribute("transform");
         if (transformAttr != null)
@@ -119,139 +588,268 @@ public class SvgImporter
             currentTransform.Multiply(localMat);
         }
 
-        bool isVisible = IsVisible(elem);
-        // We traverse children even if "g" has clear visibility issues?
-        // SVG 'display="none"' applies to children. 
-        // 'visibility="hidden"' elements still take space but don't draw. 
-        // For laser, hidden usually means ignore.
-        
-        if (!isVisible) return;
-
-        string name = elem.Name.LocalName.ToLower();
-
-        switch (name)
+        // Nested <svg> establishes x/y translation and viewBox scaling
+        if (name == "svg" && !isRootSvg)
         {
-            case "g":
-            case "svg":
-            case "a": // anchor, treat as group
-                foreach (var child in elem.Elements())
+            float sx = ParseDimension(elem.Attribute("x")?.Value, 0);
+            float sy = ParseDimension(elem.Attribute("y")?.Value, 0);
+            if (sx != 0 || sy != 0) currentTransform.Translate(sx, sy);
+
+            var vbAttr = elem.Attribute("viewBox");
+            if (vbAttr != null)
+            {
+                var parts = ParseNumbers(vbAttr.Value);
+                if (parts.Length == 4 && parts[2] > 0 && parts[3] > 0)
                 {
-                    ParseElement(child, list, currentTransform);
+                    float nw = ParseDimension(elem.Attribute("width")?.Value, parts[2]);
+                    float nh = ParseDimension(elem.Attribute("height")?.Value, parts[3]);
+                    currentTransform.Scale(nw / parts[2], nh / parts[3]);
+                    currentTransform.Translate(-parts[0], -parts[1]);
                 }
-                break;
-                
-            case "path":
-                ParsePath(elem, list, currentTransform);
-                break;
-                
-            case "rect":
-                ParseRect(elem, list, currentTransform);
-                break;
-                
-            case "circle":
-                ParseCircle(elem, list, currentTransform);
-                break;
-                
-            case "ellipse":
-                ParseEllipse(elem, list, currentTransform);
-                break;
-                
-            case "line":
-                ParseLine(elem, list, currentTransform);
-                break;
-                
-            case "polyline":
-                ParsePolyline(elem, list, currentTransform, false);
-                break;
-                
-            case "polygon":
-                ParsePolyline(elem, list, currentTransform, true);
-                break;
-                
-            case "image":
-                ParseImage(elem, list, currentTransform);
-                break;
-                
-            case "text":
-                ParseText(elem, list, currentTransform);
-                break;
+            }
+        }
+
+        var props = ResolveElementProperties(elem, ctx);
+        var style = BuildChildStyle(elem, parentStyle, props, currentTransform, ctx, out bool displayNone, out bool clipEmpty);
+
+        try
+        {
+            // display="none", opacity==0, or empty clip-path hides the entire subtree unconditionally
+            if (displayNone || style.Opacity <= 0.001f || clipEmpty)
+                return;
+
+            bool elementVisible = style.Visibility != "hidden" && style.Visibility != "collapse";
+
+            switch (name)
+            {
+                case "g":
+                case "svg":
+                case "a":
+                case "symbol":
+                    foreach (var child in elem.Elements())
+                    {
+                        ParseElement(child, list, currentTransform, style, ctx, isRootSvg: false, allowTemplateContainer: false, depth: depth + 1);
+                    }
+                    break;
+
+                case "use":
+                    if (elementVisible)
+                        ParseUse(elem, list, currentTransform, style, ctx, depth);
+                    break;
+
+                case "path":
+                    if (elementVisible) ParsePath(elem, list, currentTransform, style);
+                    break;
+
+                case "rect":
+                    if (elementVisible) ParseRect(elem, list, currentTransform, style);
+                    break;
+
+                case "circle":
+                    if (elementVisible) ParseCircle(elem, list, currentTransform, style);
+                    break;
+
+                case "ellipse":
+                    if (elementVisible) ParseEllipse(elem, list, currentTransform, style);
+                    break;
+
+                case "line":
+                    if (elementVisible) ParseLine(elem, list, currentTransform, style);
+                    break;
+
+                case "polyline":
+                    if (elementVisible) ParsePolyline(elem, list, currentTransform, style, false);
+                    break;
+
+                case "polygon":
+                    if (elementVisible) ParsePolyline(elem, list, currentTransform, style, true);
+                    break;
+
+                case "image":
+                    if (elementVisible) ParseImage(elem, list, currentTransform, style, ctx);
+                    break;
+
+                case "text":
+                    if (elementVisible) ParseText(elem, list, currentTransform, style, ctx);
+                    break;
+            }
+        }
+        finally
+        {
+            style.ClipRegion?.Dispose();
         }
     }
 
-    private static bool IsVisible(XElement elem)
+    private static void ParseUse(
+        XElement useElem,
+        List<LaserObject> list,
+        Matrix currentTransform,
+        SvgStyleContext style,
+        SvgImportContext ctx,
+        int depth)
     {
-        var display = GetStyleOrAttribute(elem, "display");
-        if (display == "none") return false;
+        if (depth >= 16) return;
 
-        var visibility = GetStyleOrAttribute(elem, "visibility");
-        if (visibility == "hidden" || visibility == "collapse") return false;
+        string? href = useElem.Attribute("href")?.Value ??
+                       useElem.Attribute(XNamespace.Get("http://www.w3.org/1999/xlink") + "href")?.Value;
+        if (string.IsNullOrWhiteSpace(href)) return;
 
-        return true;
+        string targetId = href.StartsWith("#") ? href.Substring(1) : href;
+        if (!ctx.IdLookup.TryGetValue(targetId, out var target)) return;
+        if (!ctx.ActiveUseIds.Add(targetId)) return; // Prevent cyclic <use>
+
+        try
+        {
+            float ux = ParseDimension(useElem.Attribute("x")?.Value, 0);
+            float uy = ParseDimension(useElem.Attribute("y")?.Value, 0);
+
+            using var useMat = currentTransform.Clone();
+            if (ux != 0 || uy != 0) useMat.Translate(ux, uy);
+
+            if (target.Name.LocalName.Equals("symbol", StringComparison.OrdinalIgnoreCase))
+            {
+                var vbAttr = target.Attribute("viewBox");
+                if (vbAttr != null)
+                {
+                    var parts = ParseNumbers(vbAttr.Value);
+                    if (parts.Length == 4 && parts[2] > 0 && parts[3] > 0)
+                    {
+                        float uw = ParseDimension(useElem.Attribute("width")?.Value, parts[2]);
+                        float uh = ParseDimension(useElem.Attribute("height")?.Value, parts[3]);
+                        useMat.Scale(uw / parts[2], uh / parts[3]);
+                        useMat.Translate(-parts[0], -parts[1]);
+                    }
+                }
+            }
+
+            ParseElement(target, list, useMat, style, ctx, isRootSvg: false, allowTemplateContainer: true, depth: depth + 1);
+        }
+        finally
+        {
+            ctx.ActiveUseIds.Remove(targetId);
+        }
     }
 
-    private static bool HasStrokeOrFill(XElement elem)
+    private static GraphicsPath? BuildShapeGraphicsPath(XElement elem)
     {
-        // For Laser, we care if it exists visually.
-        // Fill defaults to black in SVG if not specified? Actually defaults to black.
-        // But if fill="none" and stroke="none", ignore.
-        
-        string? fill = GetStyleOrAttribute(elem, "fill");
-        string? stroke = GetStyleOrAttribute(elem, "stroke");
-        
-        bool noFill = fill == "none" || fill == "transparent";
-        bool noStroke = stroke == "none" || stroke == "transparent";
-
-        // If both are explicitly none, then it's invisible (clipping path etc)
-        // Note: Default fill is black, Default stroke is none.
-        // So if fill is missing, it is black (visible).
-        
-        return !(noFill && (noStroke || string.IsNullOrEmpty(stroke)));
+        string name = elem.Name.LocalName.ToLowerInvariant();
+        switch (name)
+        {
+            case "path":
+            {
+                var d = elem.Attribute("d")?.Value;
+                if (string.IsNullOrWhiteSpace(d)) return null;
+                return ParsePathData(d);
+            }
+            case "rect":
+            {
+                float x = ParseDimension(elem.Attribute("x")?.Value, 0);
+                float y = ParseDimension(elem.Attribute("y")?.Value, 0);
+                float w = ParseDimension(elem.Attribute("width")?.Value, 0);
+                float h = ParseDimension(elem.Attribute("height")?.Value, 0);
+                if (w <= 0 || h <= 0) return null;
+                float? rxRaw = elem.Attribute("rx") != null ? ParseDimension(elem.Attribute("rx")!.Value, 0) : null;
+                float? ryRaw = elem.Attribute("ry") != null ? ParseDimension(elem.Attribute("ry")!.Value, 0) : null;
+                return CreateRoundedRectPath(x, y, w, h, rxRaw, ryRaw);
+            }
+            case "circle":
+            {
+                float cx = ParseDimension(elem.Attribute("cx")?.Value, 0);
+                float cy = ParseDimension(elem.Attribute("cy")?.Value, 0);
+                float r = ParseDimension(elem.Attribute("r")?.Value, 0);
+                if (r <= 0) return null;
+                var gp = new GraphicsPath();
+                gp.AddEllipse(cx - r, cy - r, r * 2, r * 2);
+                return gp;
+            }
+            case "ellipse":
+            {
+                float cx = ParseDimension(elem.Attribute("cx")?.Value, 0);
+                float cy = ParseDimension(elem.Attribute("cy")?.Value, 0);
+                float rx = ParseDimension(elem.Attribute("rx")?.Value, 0);
+                float ry = ParseDimension(elem.Attribute("ry")?.Value, 0);
+                if (rx <= 0 || ry <= 0) return null;
+                var gp = new GraphicsPath();
+                gp.AddEllipse(cx - rx, cy - ry, rx * 2, ry * 2);
+                return gp;
+            }
+            case "polygon":
+            case "polyline":
+            {
+                var nums = ParseNumbers(elem.Attribute("points")?.Value ?? "");
+                if (nums.Length < 4) return null;
+                var pts = new PointF[nums.Length / 2];
+                for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(nums[i * 2], nums[i * 2 + 1]);
+                var gp = new GraphicsPath();
+                if (name == "polygon") gp.AddPolygon(pts);
+                else gp.AddLines(pts);
+                return gp;
+            }
+            default:
+                return null;
+        }
     }
 
-    private static void ParsePath(XElement elem, List<LaserObject> list, Matrix transform)
+    private static GraphicsPath CreateRoundedRectPath(float x, float y, float w, float h, float? rxAttr, float? ryAttr)
     {
-        if (!HasStrokeOrFill(elem)) return;
+        var gp = new GraphicsPath();
+        float rx = rxAttr ?? (ryAttr ?? 0f);
+        float ry = ryAttr ?? (rxAttr ?? 0f);
+        rx = Math.Clamp(rx, 0f, w / 2f);
+        ry = Math.Clamp(ry, 0f, h / 2f);
+
+        if (rx <= 1e-4f || ry <= 1e-4f)
+        {
+            gp.AddRectangle(new RectangleF(x, y, w, h));
+            return gp;
+        }
+
+        float dx = rx * 2f;
+        float dy = ry * 2f;
+        gp.StartFigure();
+        gp.AddLine(x + rx, y, x + w - rx, y);
+        gp.AddArc(x + w - dx, y, dx, dy, 270, 90);
+        gp.AddLine(x + w, y + ry, x + w, y + h - ry);
+        gp.AddArc(x + w - dx, y + h - dy, dx, dy, 0, 90);
+        gp.AddLine(x + w - rx, y + h, x + rx, y + h);
+        gp.AddArc(x, y + h - dy, dx, dy, 90, 90);
+        gp.AddLine(x, y + h - ry, x, y + ry);
+        gp.AddArc(x, y, dx, dy, 180, 90);
+        gp.CloseFigure();
+        return gp;
+    }
+
+    private static void ParsePath(XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style)
+    {
+        if (!HasVisiblePaint(style)) return;
 
         var d = elem.Attribute("d")?.Value;
         if (string.IsNullOrWhiteSpace(d)) return;
 
         using var gp = ParsePathData(d);
-        AddGraphicsPath(gp, elem, list, transform);
+        AddGraphicsPath(gp, elem, list, transform, style);
     }
 
-    private static void ParseRect(XElement elem, List<LaserObject> list, Matrix transform)
+    private static void ParseRect(XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style)
     {
-        if (!HasStrokeOrFill(elem)) return;
+        if (!HasVisiblePaint(style)) return;
 
         float x = ParseDimension(elem.Attribute("x")?.Value, 0);
         float y = ParseDimension(elem.Attribute("y")?.Value, 0);
         float w = ParseDimension(elem.Attribute("width")?.Value, 0);
         float h = ParseDimension(elem.Attribute("height")?.Value, 0);
-        float rx = ParseDimension(elem.Attribute("rx")?.Value, 0);
-        float ry = ParseDimension(elem.Attribute("ry")?.Value, 0);
-
         if (w <= 0 || h <= 0) return;
 
-        using var gp = new GraphicsPath();
-        if (rx > 0 || ry > 0)
-        {
-            // Simplified rounded rect
-            // Precise implementation would add arcs
-            // For now, just add rect or approximate?
-            // Let's do simple rect for robustness unless requested otherwise
-            gp.AddRectangle(new RectangleF(x, y, w, h));
-        }
-        else
-        {
-            gp.AddRectangle(new RectangleF(x, y, w, h));
-        }
+        float? rx = elem.Attribute("rx") != null ? ParseDimension(elem.Attribute("rx")!.Value, 0) : null;
+        float? ry = elem.Attribute("ry") != null ? ParseDimension(elem.Attribute("ry")!.Value, 0) : null;
 
-        AddGraphicsPath(gp, elem, list, transform);
+        using var gp = CreateRoundedRectPath(x, y, w, h, rx, ry);
+        AddGraphicsPath(gp, elem, list, transform, style);
     }
 
-    private static void ParseCircle(XElement elem, List<LaserObject> list, Matrix transform)
+    private static void ParseCircle(XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style)
     {
-        if (!HasStrokeOrFill(elem)) return;
+        if (!HasVisiblePaint(style)) return;
 
         float cx = ParseDimension(elem.Attribute("cx")?.Value, 0);
         float cy = ParseDimension(elem.Attribute("cy")?.Value, 0);
@@ -262,12 +860,12 @@ public class SvgImporter
         using var gp = new GraphicsPath();
         gp.AddEllipse(cx - r, cy - r, r * 2, r * 2);
 
-        AddGraphicsPath(gp, elem, list, transform);
+        AddGraphicsPath(gp, elem, list, transform, style);
     }
 
-    private static void ParseEllipse(XElement elem, List<LaserObject> list, Matrix transform)
+    private static void ParseEllipse(XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style)
     {
-        if (!HasStrokeOrFill(elem)) return;
+        if (!HasVisiblePaint(style)) return;
 
         float cx = ParseDimension(elem.Attribute("cx")?.Value, 0);
         float cy = ParseDimension(elem.Attribute("cy")?.Value, 0);
@@ -279,12 +877,12 @@ public class SvgImporter
         using var gp = new GraphicsPath();
         gp.AddEllipse(cx - rx, cy - ry, rx * 2, ry * 2);
 
-        AddGraphicsPath(gp, elem, list, transform);
+        AddGraphicsPath(gp, elem, list, transform, style);
     }
 
-    private static void ParseLine(XElement elem, List<LaserObject> list, Matrix transform)
+    private static void ParseLine(XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style)
     {
-        if (!HasStrokeOrFill(elem)) return;
+        if (!HasVisiblePaint(style)) return;
 
         float x1 = ParseDimension(elem.Attribute("x1")?.Value, 0);
         float y1 = ParseDimension(elem.Attribute("y1")?.Value, 0);
@@ -294,12 +892,12 @@ public class SvgImporter
         using var gp = new GraphicsPath();
         gp.AddLine(x1, y1, x2, y2);
 
-        AddGraphicsPath(gp, elem, list, transform);
+        AddGraphicsPath(gp, elem, list, transform, style);
     }
 
-    private static void ParsePolyline(XElement elem, List<LaserObject> list, Matrix transform, bool closed)
+    private static void ParsePolyline(XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style, bool closed)
     {
-        if (!HasStrokeOrFill(elem)) return;
+        if (!HasVisiblePaint(style)) return;
 
         var pointsAttr = elem.Attribute("points")?.Value;
         if (string.IsNullOrWhiteSpace(pointsAttr)) return;
@@ -319,106 +917,107 @@ public class SvgImporter
         else
             gp.AddLines(points);
 
-        AddGraphicsPath(gp, elem, list, transform);
+        AddGraphicsPath(gp, elem, list, transform, style);
     }
 
-    private static void ParseImage(XElement elem, List<LaserObject> list, Matrix transform)
+    private static void ParseImage(XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style, SvgImportContext ctx)
     {
-         var href = elem.Attribute(XNamespace.Get("http://www.w3.org/1999/xlink") + "href")?.Value 
-                   ?? elem.Attribute("href")?.Value;
+        if (style.Opacity <= 0.001f) return;
 
-         if (string.IsNullOrEmpty(href)) return;
+        var href = elem.Attribute(XNamespace.Get("http://www.w3.org/1999/xlink") + "href")?.Value
+                  ?? elem.Attribute("href")?.Value;
 
-         float x = ParseDimension(elem.Attribute("x")?.Value, 0);
-         float y = ParseDimension(elem.Attribute("y")?.Value, 0);
-         float w = ParseDimension(elem.Attribute("width")?.Value, 0);
-         float h = ParseDimension(elem.Attribute("height")?.Value, 0);
+        if (string.IsNullOrEmpty(href)) return;
 
-         // Load Image Logic
-         Bitmap? bitmap = null;
-         try 
-         {
-             if (href.StartsWith("data:image"))
-             {
-                 var idx = href.IndexOf(",");
-                 if (idx > 0)
-                 {
-                     var base64 = href.Substring(idx + 1);
-                     var bytes = Convert.FromBase64String(base64);
-                     using var ms = new MemoryStream(bytes);
-                     bitmap = new Bitmap(ms);
-                 }
-             }
-             else
-             {
-                 // Handle relative paths if needed, assuming absolute for now or strictly strictly relative to CWD?
-                 // Original logic tried to be smart about paths.
-                 // For now, simple check.
-                 if (File.Exists(href))
-                 {
-                     bitmap = new Bitmap(href);
-                 }
-                 else
-                 {
-                     // Try relative to the generic workspace? 
-                     // Since we don't have original filepath easily here (passed into Import, but static).
-                     // We can assume href is absolute or valid.
-                 }
-             }
+        float x = ParseDimension(elem.Attribute("x")?.Value, 0);
+        float y = ParseDimension(elem.Attribute("y")?.Value, 0);
+        float w = ParseDimension(elem.Attribute("width")?.Value, 0);
+        float h = ParseDimension(elem.Attribute("height")?.Value, 0);
+        if (w <= 0 || h <= 0) return;
 
-             if (bitmap != null)
-             {
-                 using (bitmap)
-                 {
-                     var lImg = new LaserImage();
-                     lImg.Name = elem.Attribute("id")?.Value ?? "Image";
-                     lImg.Image = new Bitmap(bitmap);
-                     lImg.Size = new SizeF(w, h);
-                     
-                      // Transform position
-                     var pts = new PointF[] { new PointF(x, y) };
-                     transform.TransformPoints(pts);
-                     
-                     // Used scale from matrix
-                     float scaleX = (float)Math.Sqrt(transform.Elements[0] * transform.Elements[0] + transform.Elements[1] * transform.Elements[1]);
-                     
-                     lImg.Size = new SizeF(w * scaleX, h * scaleX);
-                     // Y-flip correction: SVG Top-Left becomes Laser Bottom-Left
-                     lImg.Position = new PointF(pts[0].X, pts[0].Y - lImg.Size.Height);
+        Bitmap? bitmap = null;
+        try
+        {
+            if (href.StartsWith("data:image", StringComparison.OrdinalIgnoreCase))
+            {
+                var idx = href.IndexOf(',');
+                if (idx > 0)
+                {
+                    var base64 = href.Substring(idx + 1);
+                    var bytes = Convert.FromBase64String(base64);
+                    using var ms = new MemoryStream(bytes);
+                    bitmap = new Bitmap(ms);
+                }
+            }
+            else
+            {
+                string candidatePath = href;
+                if (!Path.IsPathRooted(candidatePath) && !string.IsNullOrEmpty(ctx.BaseDirectory))
+                {
+                    string combined = Path.Combine(ctx.BaseDirectory, candidatePath);
+                    if (File.Exists(combined)) candidatePath = combined;
+                }
+                if (File.Exists(candidatePath))
+                {
+                    bitmap = new Bitmap(candidatePath);
+                }
+            }
 
-                     list.Add(lImg);
-                 }
-             }
-         }
-         catch { }
+            if (bitmap != null)
+            {
+                using (bitmap)
+                {
+                    var pts = new PointF[] { new PointF(x, y) };
+                    transform.TransformPoints(pts);
+
+                    float scaleX = (float)Math.Sqrt(transform.Elements[0] * transform.Elements[0] + transform.Elements[1] * transform.Elements[1]);
+                    float scaleY = (float)Math.Sqrt(transform.Elements[2] * transform.Elements[2] + transform.Elements[3] * transform.Elements[3]);
+                    if (scaleY <= 0) scaleY = scaleX;
+
+                    var size = new SizeF(w * scaleX, h * scaleY);
+                    var pos = new PointF(pts[0].X, pts[0].Y - size.Height);
+                    if (IsElementClippedOut(style.ClipRegion, new RectangleF(pos, size)))
+                        return;
+
+                    var lImg = new LaserImage
+                    {
+                        Name = elem.Attribute("id")?.Value ?? "Image",
+                        Image = new Bitmap(bitmap),
+                        Size = size,
+                        Position = pos
+                    };
+                    list.Add(lImg);
+                }
+            }
+        }
+        catch { }
     }
-    
-    private static void ParseText(XElement elem, List<LaserObject> list, Matrix transform)
+
+    private static void ParseText(XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style, SvgImportContext ctx)
     {
-        // Check for textPath
+        if (!HasVisiblePaint(style)) return;
+
         var textPath = elem.Elements().FirstOrDefault(e => e.Name.LocalName == "textPath");
         if (textPath != null)
         {
-            ParseTextPath(elem, textPath, list, transform);
+            ParseTextPath(elem, textPath, list, transform, style, ctx);
             return;
         }
 
-        // Minimal text support
         var txt = elem.Value?.Trim();
         if (string.IsNullOrEmpty(txt))
         {
-             // Check tspan
-             var tspan = elem.Element(XNamespace.Get("http://www.w3.org/2000/svg") + "tspan");
-             if (tspan != null) txt = tspan.Value?.Trim();
+            var tspan = elem.Element(XNamespace.Get("http://www.w3.org/2000/svg") + "tspan");
+            if (tspan != null) txt = tspan.Value?.Trim();
         }
-        
+
         if (string.IsNullOrEmpty(txt)) return;
 
         float x = ParseDimension(elem.Attribute("x")?.Value, 0);
         float y = ParseDimension(elem.Attribute("y")?.Value, 0);
-        float fontSize = ParseDimension(GetStyleOrAttribute(elem, "font-size"), 12);
-        string fontFamily = ValidateFont(GetStyleOrAttribute(elem, "font-family"));
-        string textAnchor = GetStyleOrAttribute(elem, "text-anchor")?.ToLower() ?? "start";
+        float fontSize = ParseDimension(style.FontSize, 12);
+        string fontFamily = ValidateFont(style.FontFamily);
+        string textAnchor = style.TextAnchor.ToLowerInvariant();
 
         var lText = new LaserText()
         {
@@ -426,17 +1025,14 @@ public class SvgImporter
             Text = txt,
             FontSize = fontSize,
             FontName = fontFamily,
-            FontStyle = ParseFontStyle(elem)
+            FontStyle = ParseFontStyle(style)
         };
 
         if (textAnchor == "middle") lText.Anchor = TextAnchor.Middle;
         else if (textAnchor == "end") lText.Anchor = TextAnchor.End;
         else lText.Anchor = TextAnchor.Start;
 
-        // Extract transform components (Rotation and Scale)
-        // Extract rotation: atan2(m12, m11)
         float rotation = (float)(Math.Atan2(transform.Elements[1], transform.Elements[0]) * 180 / Math.PI);
-        // Extract scale: sqrt(m11^2 + m12^2)
         float scale = (float)Math.Sqrt(transform.Elements[0] * transform.Elements[0] + transform.Elements[1] * transform.Elements[1]);
 
         lText.Rotation = rotation;
@@ -445,32 +1041,39 @@ public class SvgImporter
         var pts = new PointF[] { new PointF(x, y) };
         transform.TransformPoints(pts);
         lText.Position = pts[0];
-        
+
         lText.UpdateTextSize();
+        if (IsElementClippedOut(style.ClipRegion, new RectangleF(lText.Position, lText.Size)))
+            return;
+
         list.Add(lText);
     }
-    
-    private static void ParseTextPath(XElement textElem, XElement textPathElem, List<LaserObject> list, Matrix transform)
+
+    private static void ParseTextPath(
+        XElement textElem,
+        XElement textPathElem,
+        List<LaserObject> list,
+        Matrix transform,
+        SvgStyleContext style,
+        SvgImportContext ctx)
     {
-        // 1. Resolve Path Data & Transform
         string pathData = textPathElem.Attribute("d")?.Value ?? textPathElem.Attribute("path")?.Value;
         using var refTransform = new Matrix();
 
         if (string.IsNullOrEmpty(pathData))
         {
-            // Try href
-            string href = textPathElem.Attribute("href")?.Value ?? 
+            string href = textPathElem.Attribute("href")?.Value ??
                           textPathElem.Attribute(XNamespace.Get("http://www.w3.org/1999/xlink") + "href")?.Value;
-            
+
             if (!string.IsNullOrEmpty(href))
             {
                 if (href!.StartsWith("#")) href = href.Substring(1);
-                var pathElem = GetElementById(textElem.Document, href);
+                ctx.IdLookup.TryGetValue(href, out var pathElem);
+                pathElem ??= GetElementById(textElem.Document, href);
                 if (pathElem != null)
                 {
                     pathData = pathElem.Attribute("d")?.Value;
-                    
-                    // Apply transform from referenced element
+
                     var tStr = pathElem.Attribute("transform")?.Value;
                     if (!string.IsNullOrEmpty(tStr))
                     {
@@ -483,137 +1086,98 @@ public class SvgImporter
 
         if (string.IsNullOrEmpty(pathData)) return;
 
-        // 2. Create the Backbone Path (LaserPath)
-        // Referenced path is usually not visible unless explicitly listed elsewhere.
-        // But for 'textPath', we might need to store the path if we want dynamic updates.
-        // We create a hidden LaserPath for the text to follow.
-        
         var backbonePath = new LaserPath();
         backbonePath.Name = (textElem.Attribute("id")?.Value ?? "TextPath") + "_Backbone";
-        backbonePath.IsEnabled = false; // Hidden/Support path
-        backbonePath.LayerId = Guid.Empty; // Or same layer?
-        
+        backbonePath.IsEnabled = false;
+        backbonePath.LayerId = Guid.Empty;
+
         using (var gp = ParsePathData(pathData!))
         {
             if (!refTransform.IsIdentity)
             {
                 gp.Transform(refTransform);
             }
-            
-            // Apply current transform (group transform) to the backbone?
-            // SVG spec: "The 'text' element's user coordinate system... is applied to the text... 
-            // The 'textPath' refers to a 'path'... The glyphs are rendered along the path..."
-            // Usually the path definition is in its own coordinate space. 
-            // If the path is referenced by href, it's usually defined in defs or elsewhere.
-            // The text element's transform applies to the whole result.
-            // BUT: We want the LaserPath to be in World Coordinates so that LaserText (which has its own position logic) can follow it.
-            // If we put the LaserPath in the list, we usually apply 'transform' to it (as done in AddGraphicsPath).
-            // So yes, we should apply 'transform' to the backbone so it sits incorrectly in the final world.
-            
+
             gp.Transform(transform);
-            
-            // Flatten for our internal logic (points list)
+
             gp.Flatten(null, AppConfiguration.Instance.SvgCurveQuality);
             if (gp.PointCount == 0) return;
             backbonePath.Points = new List<PointF>(gp.PathPoints);
             backbonePath.UpdateBounds();
         }
-        
-        List<PointF> backbonePoints = backbonePath.Points;
-        
-        list.Add(backbonePath); // Add as hidden object
 
-        // 3. Create LaserText
-        // Check xml:space
-        string xmlSpace = textElem.Attribute(XNamespace.Xml + "space")?.Value ?? 
-                          textPathElem.Attribute(XNamespace.Xml + "space")?.Value ?? 
+        List<PointF> backbonePoints = backbonePath.Points;
+
+        string xmlSpace = textElem.Attribute(XNamespace.Xml + "space")?.Value ??
+                          textPathElem.Attribute(XNamespace.Xml + "space")?.Value ??
                           "default";
-        
+
         string rawTxt = textPathElem.Value ?? "";
-        string txt;
-        if (xmlSpace == "preserve")
-        {
-            txt = rawTxt; 
-        }
-        else
-        {
-            txt = System.Text.RegularExpressions.Regex.Replace(rawTxt, @"\s+", " ").Trim();
-        }
+        string txt = xmlSpace == "preserve"
+            ? rawTxt
+            : Regex.Replace(rawTxt, @"\s+", " ").Trim();
 
         if (string.IsNullOrEmpty(txt)) return;
 
-        float fontSize = ParseDimension(GetStyleOrAttribute(textElem, "font-size"), 12);
+        float fontSize = ParseDimension(style.FontSize, 12);
         float scaleFactor = (float)Math.Sqrt(transform.Elements[0] * transform.Elements[0] + transform.Elements[1] * transform.Elements[1]);
         if (scaleFactor > 0.0001f) fontSize *= scaleFactor;
-        string fontFamily = ValidateFont(GetStyleOrAttribute(textElem, "font-family"));
-        
+        string fontFamily = ValidateFont(style.FontFamily);
+
         FontFamily ffmTmp;
         try { ffmTmp = new FontFamily(fontFamily); } catch { ffmTmp = new FontFamily(FontFamily.GenericSansSerif.Name); }
         using var ffm = ffmTmp;
-        
+
         var lText = new LaserText()
         {
             Name = textElem.Attribute("id")?.Value ?? "TextPathObj",
             Text = txt,
             FontSize = fontSize,
             FontName = fontFamily,
-            FontStyle = ParseFontStyle(textElem),
+            FontStyle = ParseFontStyle(style),
             PathId = backbonePath.Id,
             IsEnabled = true
         };
 
-        string textAnchor = GetStyleOrAttribute(textElem, "text-anchor")?.ToLower() ?? "start";
+        string textAnchor = style.TextAnchor.ToLowerInvariant();
         if (textAnchor == "middle") lText.Anchor = TextAnchor.Middle;
         else if (textAnchor == "end") lText.Anchor = TextAnchor.End;
         else lText.Anchor = TextAnchor.Start;
 
-        // Attributes
         string? startOffsetStr = textPathElem.Attribute("startOffset")?.Value;
         if (!string.IsNullOrEmpty(startOffsetStr))
         {
             if (startOffsetStr.EndsWith("%"))
             {
-                 if (float.TryParse(startOffsetStr.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out float pctVal))
-                 {
-                     float pct = pctVal / 100f;
-                     // Calculate length
-                     float totalLen = 0;
-                     for(int i=0; i<backbonePath.Points.Count-1; i++) 
-                        totalLen += (float)Math.Sqrt(Math.Pow(backbonePath.Points[i+1].X - backbonePath.Points[i].X, 2) + Math.Pow(backbonePath.Points[i+1].Y - backbonePath.Points[i].Y, 2));
-                     lText.PathOffset = totalLen * pct;
-                 }
+                if (float.TryParse(startOffsetStr.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out float pctVal))
+                {
+                    float pct = pctVal / 100f;
+                    float totalLen = 0;
+                    for (int i = 0; i < backbonePath.Points.Count - 1; i++)
+                        totalLen += (float)Math.Sqrt(Math.Pow(backbonePath.Points[i + 1].X - backbonePath.Points[i].X, 2) + Math.Pow(backbonePath.Points[i + 1].Y - backbonePath.Points[i].Y, 2));
+                    lText.PathOffset = totalLen * pct;
+                }
             }
             else
             {
-                 lText.PathOffset = ParseDimension(startOffsetStr, 0);
+                lText.PathOffset = ParseDimension(startOffsetStr, 0);
             }
         }
-        
-        // Side
+
         string side = textPathElem.Attribute("side")?.Value?.ToLower() ?? "left";
         if (side == "right")
         {
             lText.ReversePath = true;
         }
-        
-        // Method
-        string method = textPathElem.Attribute("method")?.Value?.ToLower() ?? "align"; // Default is align per spec, stretch is distinct? 
-        // SVG 1.1 doesn't strictly have 'method' on textPath (it was proposed/SVG 2).
-        // Common Attributes: startOffset. 'method' is align | stretch.
-        // Default is 'align'.
+
+        string method = textPathElem.Attribute("method")?.Value?.ToLower() ?? "align";
         if (method == "stretch") lText.WarpMethod = TextWarpMethod.Stretch;
         else lText.WarpMethod = TextWarpMethod.Align;
 
-        // Position/Size?
-        // LaserText attached to path derives position from path.
-        // But we might want initial bounds.
-        // To get accurate bounds, we need to simulate the warp.
-        
-        // Create temporary text path
         using var tempTextGp = new GraphicsPath();
         var sf = StringFormat.GenericTypographic;
-        tempTextGp.AddString(txt, ffm, (int)lText.FontStyle, fontSize, new PointF(0, 0), sf); 
-        
+        tempTextGp.AddString(txt, ffm, (int)lText.FontStyle, fontSize, new PointF(0, 0), sf);
+
         float emHeight = ffm.GetEmHeight(lText.FontStyle);
         float cellAscent = ffm.GetCellAscent(lText.FontStyle);
         float baselineY = (fontSize * cellAscent) / emHeight;
@@ -621,9 +1185,9 @@ public class SvgImporter
         using var mat = new Matrix();
         mat.Translate(0, -baselineY);
         tempTextGp.Transform(mat);
-        
-        RectangleF finalBounds = RectangleF.Empty;
-        
+
+        RectangleF finalBounds;
+
         var effectiveBackbone = new List<PointF>(backbonePoints);
         if (lText.ReversePath)
         {
@@ -632,35 +1196,27 @@ public class SvgImporter
 
         if (lText.WarpMethod == TextWarpMethod.Stretch)
         {
-             // Debug
-             // throw new Exception($"DEBUG: STRETCH METHOD USED. Rev={lText.ReversePath}");
-
-             using var warpedGp = PathWarp.CreateWarpedPath(tempTextGp, effectiveBackbone, lText.PathOffset);
-             // Apply element transform (if any distinct from path? No, we applied transform to backbone).
-             // Backbone is in World space. Warped GP is in World Space.
-             finalBounds = warpedGp.GetBounds();
+            using var warpedGp = PathWarp.CreateWarpedPath(tempTextGp, effectiveBackbone, lText.PathOffset);
+            finalBounds = warpedGp.GetBounds();
         }
         else
         {
-            // Simulate Align Bounds
             PathWarp.ComputeBackboneProperties(effectiveBackbone, out var lengths, out var normals);
             float totalPathLen = lengths.Last();
-             
+
             float minX = float.MaxValue, minY = float.MaxValue;
             float maxX = float.MinValue, maxY = float.MinValue;
             bool hasPoints = false;
 
-            // Accurate simulation matching LaserText.Draw
             using (var tmpBmp = new Bitmap(1, 1))
             using (var g = Graphics.FromImage(tmpBmp))
             using (var f = new Font(ffm, fontSize, lText.FontStyle, GraphicsUnit.World))
             {
-                // Pre-calculate width
                 float totalWidth = 0;
                 var charAdvances = new List<float>();
                 foreach (char ch in txt)
                 {
-                    if (char.IsControl(ch)) 
+                    if (char.IsControl(ch))
                     {
                         charAdvances.Add(0);
                         continue;
@@ -681,37 +1237,34 @@ public class SvgImporter
                 {
                     float advance = charAdvances[charIndex++];
                     if (char.IsControl(ch)) continue;
-                    
+
                     if (char.IsWhiteSpace(ch)) { curX += advance; continue; }
-                     
+
                     string s = ch.ToString();
                     using (var charPath = new GraphicsPath())
                     {
                         charPath.AddString(s, ffm, (int)lText.FontStyle, fontSize, new PointF(0, 0), sf);
-                        
+
                         float charMidX = curX + advance / 2f;
                         float targetDist = charMidX + lText.PathOffset;
-                        
-                        // Handle loop
+
                         if (totalPathLen > 0.001f) targetDist = ((targetDist % totalPathLen) + totalPathLen) % totalPathLen;
 
                         PathWarp.GetPointAndNormalAt(targetDist, effectiveBackbone, lengths, normals, out PointF origin, out PointF normal);
-                         
-                        using(var mChar = new Matrix())
+
+                        using (var mChar = new Matrix())
                         {
-                            // 1. Center character cell on path point (matching Draw logic)
-                            mChar.Translate(-(advance / 2f), -baselineY); 
+                            mChar.Translate(-(advance / 2f), -baselineY);
                             mChar.Scale(1, -1, MatrixOrder.Append);
-                             
+
                             float rotAngle = (float)(Math.Atan2(-normal.X, normal.Y) * 180 / Math.PI);
                             mChar.Rotate(rotAngle, MatrixOrder.Append);
-                             
-                            // 2. Apply position + VerticalOffset
+
                             PointF finalPos = new PointF(origin.X + normal.X * lText.VerticalOffset, origin.Y + normal.Y * lText.VerticalOffset);
-                             
+
                             mChar.Translate(finalPos.X, finalPos.Y, MatrixOrder.Append);
                             charPath.Transform(mChar);
-                             
+
                             var cBounds = charPath.GetBounds();
                             if (cBounds.Left < minX) minX = cBounds.Left;
                             if (cBounds.Top < minY) minY = cBounds.Top;
@@ -723,96 +1276,81 @@ public class SvgImporter
                     curX += advance;
                 }
             }
-             
-            if (hasPoints)
-               finalBounds = new RectangleF(minX, minY, maxX - minX, maxY - minY);
-            else
-               finalBounds = new RectangleF(backbonePath.Position, new SizeF(0,0));
+
+            finalBounds = hasPoints
+                ? new RectangleF(minX, minY, maxX - minX, maxY - minY)
+                : new RectangleF(backbonePath.Position, new SizeF(0, 0));
         }
+
+        if (IsElementClippedOut(style.ClipRegion, finalBounds)) return;
 
         lText.Position = finalBounds.Location;
         lText.Size = finalBounds.Size;
-        
+
+        list.Add(backbonePath);
         list.Add(lText);
     }
-    
-    private static FontStyle ParseFontStyle(XElement elem)
+
+    private static FontStyle ParseFontStyle(SvgStyleContext style)
     {
-        FontStyle style = FontStyle.Regular;
-        string weight = GetStyleOrAttribute(elem, "font-weight")?.ToLower();
-        string fstyle = GetStyleOrAttribute(elem, "font-style")?.ToLower();
-        
+        FontStyle fstyle = FontStyle.Regular;
+        string weight = style.FontWeight.ToLowerInvariant();
+        string fs = style.FontStyle.ToLowerInvariant();
+
         if (weight == "bold" || weight == "bolder" || weight == "700" || weight == "800" || weight == "900")
-            style |= FontStyle.Bold;
-        
-        if (fstyle == "italic" || fstyle == "oblique")
-            style |= FontStyle.Italic;
-            
-        return style;
+            fstyle |= FontStyle.Bold;
+
+        if (fs == "italic" || fs == "oblique")
+            fstyle |= FontStyle.Italic;
+
+        return fstyle;
     }
 
-    private static void AddGraphicsPath(GraphicsPath gp, XElement elem, List<LaserObject> list, Matrix transform)
+    private static void AddGraphicsPath(GraphicsPath gp, XElement elem, List<LaserObject> list, Matrix transform, SvgStyleContext style)
     {
+        if (gp.PointCount == 0) return;
+
         gp.Transform(transform);
         gp.Flatten(null, AppConfiguration.Instance.SvgCurveQuality);
 
         var iterator = new GraphicsPathIterator(gp);
         iterator.Rewind();
         int subPathCount = iterator.SubpathCount;
-        
-        for(int i=0; i<subPathCount; i++)
+
+        for (int i = 0; i < subPathCount; i++)
         {
             iterator.NextSubpath(out int startIndex, out int endIndex, out bool isClosed);
-            
+
             if (endIndex < startIndex) continue;
-            
+
             var count = endIndex - startIndex + 1;
             var points = new PointF[count];
             Array.Copy(gp.PathPoints, startIndex, points, 0, count);
-            
+
             if (points.Length < 2) continue;
-            
-            var lp = new LaserPath();
-            lp.Name = (elem.Attribute("id")?.Value ?? elem.Name.LocalName) + (subPathCount > 1 ? $"_{i}" : "");
-            lp.Points = new List<PointF>(points);
-            
-            if (isClosed && points.Length > 2)
-            {
-                 if (points[0] != points[points.Length-1])
-                    lp.Points.Add(points[0]);
-            }
-            
+
             float minX = points.Min(p => p.X);
             float minY = points.Min(p => p.Y);
             float maxX = points.Max(p => p.X);
             float maxY = points.Max(p => p.Y);
-            
+
+            var bounds = new RectangleF(minX, minY, maxX - minX, maxY - minY);
+            if (IsElementClippedOut(style.ClipRegion, bounds)) continue;
+
+            var lp = new LaserPath();
+            lp.Name = (elem.Attribute("id")?.Value ?? elem.Name.LocalName) + (subPathCount > 1 ? $"_{i}" : "");
+            lp.Points = new List<PointF>(points);
+
+            if (isClosed && points.Length > 2 && points[0] != points[^1])
+            {
+                lp.Points.Add(points[0]);
+            }
+
             lp.Position = new PointF(minX, minY);
             lp.Size = new SizeF(maxX - minX, maxY - minY);
-            
+
             list.Add(lp);
         }
-    }
-
-    private static string? GetStyleOrAttribute(XElement elem, string name)
-    {
-        var attr = elem.Attribute(name)?.Value;
-        if (!string.IsNullOrEmpty(attr)) return attr;
-
-        var style = elem.Attribute("style")?.Value;
-        if (!string.IsNullOrEmpty(style))
-        {
-            var parts = style.Split(';');
-            foreach (var part in parts)
-            {
-                var kv = part.Split(':');
-                if (kv.Length == 2 && kv[0].Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
-                {
-                    return kv[1].Trim();
-                }
-            }
-        }
-        return null;
     }
 
     private static XElement? GetElementById(XDocument? doc, string id)
@@ -821,201 +1359,297 @@ public class SvgImporter
         return doc.Descendants().FirstOrDefault(e => e.Attribute("id")?.Value == id);
     }
 
-    // --- Path Parsing Helpers ---
+    // --- Stateful SVG Path Reader (supports compact Arc flags like "A10 10 0 0120 0") ---
+
+    private sealed class PathReader
+    {
+        private readonly string _d;
+        private int _pos;
+
+        public PathReader(string d)
+        {
+            _d = d;
+            _pos = 0;
+        }
+
+        public bool HasMore
+        {
+            get
+            {
+                SkipSeparators();
+                return _pos < _d.Length;
+            }
+        }
+
+        public bool NextIsCommand()
+        {
+            SkipSeparators();
+            return _pos < _d.Length && char.IsLetter(_d[_pos]);
+        }
+
+        public char ReadCommand()
+        {
+            SkipSeparators();
+            return _d[_pos++];
+        }
+
+        public float ReadNumber()
+        {
+            SkipSeparators();
+            int start = _pos;
+            if (_pos < _d.Length && (_d[_pos] == '+' || _d[_pos] == '-')) _pos++;
+
+            bool hasDigits = false;
+            while (_pos < _d.Length && char.IsDigit(_d[_pos]))
+            {
+                hasDigits = true;
+                _pos++;
+            }
+
+            if (_pos < _d.Length && _d[_pos] == '.')
+            {
+                _pos++;
+                while (_pos < _d.Length && char.IsDigit(_d[_pos]))
+                {
+                    hasDigits = true;
+                    _pos++;
+                }
+            }
+
+            if (hasDigits && _pos < _d.Length && (_d[_pos] == 'e' || _d[_pos] == 'E'))
+            {
+                int expSave = _pos++;
+                if (_pos < _d.Length && (_d[_pos] == '+' || _d[_pos] == '-')) _pos++;
+                if (_pos < _d.Length && char.IsDigit(_d[_pos]))
+                {
+                    while (_pos < _d.Length && char.IsDigit(_d[_pos])) _pos++;
+                }
+                else
+                {
+                    _pos = expSave;
+                }
+            }
+
+            if (!hasDigits)
+                throw new FormatException($"Expected number at position {start}");
+
+            return float.Parse(_d.AsSpan(start, _pos - start), NumberStyles.Float, CultureInfo.InvariantCulture);
+        }
+
+        public bool ReadFlag()
+        {
+            SkipSeparators();
+            if (_pos >= _d.Length || (_d[_pos] != '0' && _d[_pos] != '1'))
+                throw new FormatException($"Expected arc flag at position {_pos}");
+            return _d[_pos++] == '1';
+        }
+
+        private void SkipSeparators()
+        {
+            while (_pos < _d.Length && (char.IsWhiteSpace(_d[_pos]) || _d[_pos] == ','))
+            {
+                _pos++;
+            }
+        }
+    }
 
     private static GraphicsPath ParsePathData(string d)
     {
         var gp = new GraphicsPath();
-        var tokens = TokenizePath(d);
-        int i = 0;
+        var pr = new PathReader(d);
         PointF currentPoint = new PointF(0, 0);
         PointF startPoint = new PointF(0, 0);
         PointF lastControl = new PointF(0, 0);
         char lastCmd = ' ';
 
-        while (i < tokens.Count)
+        while (pr.HasMore)
         {
-            // A malformed path (truncated or non-numeric tokens) must not crash the
-            // import - stop parsing this path and keep whatever was built so far.
             try
             {
-            char cmd = tokens[i][0];
-            if (char.IsLetter(cmd))
-            {
-                i++;
-            }
-            else
-            {
-                // Implicit repeat of last command (with exceptions)
-                 if (lastCmd == 'M') cmd = 'L';
-                 else if (lastCmd == 'm') cmd = 'l';
-                 else cmd = lastCmd;
-                 // Don't increment i, token is value
-            }
+                char prevCmd = lastCmd;
+                char cmd;
+                if (pr.NextIsCommand())
+                {
+                    cmd = pr.ReadCommand();
+                }
+                else
+                {
+                    if (prevCmd == ' ') break;
+                    if (prevCmd == 'M') cmd = 'L';
+                    else if (prevCmd == 'm') cmd = 'l';
+                    else cmd = prevCmd;
+                }
 
-            lastCmd = cmd;
-            bool isRel = char.IsLower(cmd);
+                lastCmd = cmd;
+                bool isRel = char.IsLower(cmd);
 
-            switch (char.ToUpper(cmd))
-            {
-                case 'M':
+                switch (char.ToUpper(cmd))
+                {
+                    case 'M':
                     {
-                        var p = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
+                        var p = new PointF(pr.ReadNumber(), pr.ReadNumber());
                         if (isRel) p = Add(currentPoint, p);
                         startPoint = p;
                         currentPoint = p;
-                        // M doesn't draw, enables starting new figure implicitly? 
-                        // GraphicsPath.StartFigure is implicit on AddLine/Curve if separated.
                         gp.StartFigure();
+                        break;
                     }
-                    break;
-                case 'L':
+                    case 'L':
                     {
-                        var p = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
+                        var p = new PointF(pr.ReadNumber(), pr.ReadNumber());
                         if (isRel) p = Add(currentPoint, p);
                         gp.AddLine(currentPoint, p);
                         currentPoint = p;
+                        break;
                     }
-                    break;
-                case 'H':
+                    case 'H':
                     {
-                        float val = float.Parse(tokens[i++], CultureInfo.InvariantCulture);
+                        float val = pr.ReadNumber();
                         var p = new PointF(isRel ? currentPoint.X + val : val, currentPoint.Y);
                         gp.AddLine(currentPoint, p);
                         currentPoint = p;
+                        break;
                     }
-                    break;
-                case 'V':
+                    case 'V':
                     {
-                        float val = float.Parse(tokens[i++], CultureInfo.InvariantCulture);
+                        float val = pr.ReadNumber();
                         var p = new PointF(currentPoint.X, isRel ? currentPoint.Y + val : val);
                         gp.AddLine(currentPoint, p);
                         currentPoint = p;
+                        break;
                     }
-                    break;
-                case 'C':
+                    case 'C':
                     {
-                        var c1 = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
-                        var c2 = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
-                        var p = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
+                        var c1 = new PointF(pr.ReadNumber(), pr.ReadNumber());
+                        var c2 = new PointF(pr.ReadNumber(), pr.ReadNumber());
+                        var p = new PointF(pr.ReadNumber(), pr.ReadNumber());
                         if (isRel) { c1 = Add(currentPoint, c1); c2 = Add(currentPoint, c2); p = Add(currentPoint, p); }
-                        gp.AddBezier(currentPoint, c1, c2, p);
-                        lastControl = c2; 
-                        currentPoint = p;
-                    }
-                    break;
-                case 'S':
-                    {
-                        // Reflect last control point around current point
-                        var c1 = currentPoint;
-                        if (lastCmd == 'C' || lastCmd == 'c' || lastCmd == 'S' || lastCmd == 's')
-                        {
-                            c1 = new PointF(2 * currentPoint.X - lastControl.X, 2 * currentPoint.Y - lastControl.Y);
-                        }
-                        
-                        var c2 = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
-                        var p = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
-                        if (isRel) { c2 = Add(currentPoint, c2); p = Add(currentPoint, p); }
-                        
                         gp.AddBezier(currentPoint, c1, c2, p);
                         lastControl = c2;
                         currentPoint = p;
+                        break;
                     }
-                    break;
-                 case 'Q': // Quadratic
-                    {
-                        var c1 = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
-                        var p = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
-                        if (isRel) { c1 = Add(currentPoint, c1); p = Add(currentPoint, p); }
-                        
-                        // Convert Quad to Cubic
-                        // CP1 = P0 + 2/3 (C1 - P0)
-                        // CP2 = P + 2/3 (C1 - P)
-                        var cp1 = new PointF(currentPoint.X + 2.0f/3.0f * (c1.X - currentPoint.X), currentPoint.Y + 2.0f/3.0f * (c1.Y - currentPoint.Y));
-                        var cp2 = new PointF(p.X + 2.0f/3.0f * (c1.X - p.X), p.Y + 2.0f/3.0f * (c1.Y - p.Y));
-                        
-                        gp.AddBezier(currentPoint, cp1, cp2, p);
-                        lastControl = c1;
-                        currentPoint = p;
-                    }
-                    break;
-                  case 'T': // Smooth Quadratic
+                    case 'S':
                     {
                         var c1 = currentPoint;
-                        if (lastCmd == 'Q' || lastCmd == 'q' || lastCmd == 'T' || lastCmd == 't')
+                        if (prevCmd == 'C' || prevCmd == 'c' || prevCmd == 'S' || prevCmd == 's')
                         {
-                             c1 = new PointF(2 * currentPoint.X - lastControl.X, 2 * currentPoint.Y - lastControl.Y);
+                            c1 = new PointF(2 * currentPoint.X - lastControl.X, 2 * currentPoint.Y - lastControl.Y);
                         }
-                        var p = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
-                        if (isRel) { p = Add(currentPoint, p); }
 
-                        var cp1 = new PointF(currentPoint.X + 2.0f/3.0f * (c1.X - currentPoint.X), currentPoint.Y + 2.0f/3.0f * (c1.Y - currentPoint.Y));
-                        var cp2 = new PointF(p.X + 2.0f/3.0f * (c1.X - p.X), p.Y + 2.0f/3.0f * (c1.Y - p.Y));
-                        
+                        var c2 = new PointF(pr.ReadNumber(), pr.ReadNumber());
+                        var p = new PointF(pr.ReadNumber(), pr.ReadNumber());
+                        if (isRel) { c2 = Add(currentPoint, c2); p = Add(currentPoint, p); }
+
+                        gp.AddBezier(currentPoint, c1, c2, p);
+                        lastControl = c2;
+                        currentPoint = p;
+                        break;
+                    }
+                    case 'Q':
+                    {
+                        var c1 = new PointF(pr.ReadNumber(), pr.ReadNumber());
+                        var p = new PointF(pr.ReadNumber(), pr.ReadNumber());
+                        if (isRel) { c1 = Add(currentPoint, c1); p = Add(currentPoint, p); }
+
+                        var cp1 = new PointF(currentPoint.X + 2.0f / 3.0f * (c1.X - currentPoint.X), currentPoint.Y + 2.0f / 3.0f * (c1.Y - currentPoint.Y));
+                        var cp2 = new PointF(p.X + 2.0f / 3.0f * (c1.X - p.X), p.Y + 2.0f / 3.0f * (c1.Y - p.Y));
+
                         gp.AddBezier(currentPoint, cp1, cp2, p);
                         lastControl = c1;
                         currentPoint = p;
+                        break;
                     }
-                    break;
-                  case 'A':
+                    case 'T':
                     {
-                        float rx = float.Parse(tokens[i++], CultureInfo.InvariantCulture);
-                        float ry = float.Parse(tokens[i++], CultureInfo.InvariantCulture);
-                        float angle = float.Parse(tokens[i++], CultureInfo.InvariantCulture);
-                        bool largeArc = tokens[i++] == "1";
-                        bool sweep = tokens[i++] == "1";
-                        var p = new PointF(float.Parse(tokens[i++], CultureInfo.InvariantCulture), float.Parse(tokens[i++], CultureInfo.InvariantCulture));
+                        var c1 = currentPoint;
+                        if (prevCmd == 'Q' || prevCmd == 'q' || prevCmd == 'T' || prevCmd == 't')
+                        {
+                            c1 = new PointF(2 * currentPoint.X - lastControl.X, 2 * currentPoint.Y - lastControl.Y);
+                        }
+                        var p = new PointF(pr.ReadNumber(), pr.ReadNumber());
                         if (isRel) p = Add(currentPoint, p);
-                        
+
+                        var cp1 = new PointF(currentPoint.X + 2.0f / 3.0f * (c1.X - currentPoint.X), currentPoint.Y + 2.0f / 3.0f * (c1.Y - currentPoint.Y));
+                        var cp2 = new PointF(p.X + 2.0f / 3.0f * (c1.X - p.X), p.Y + 2.0f / 3.0f * (c1.Y - p.Y));
+
+                        gp.AddBezier(currentPoint, cp1, cp2, p);
+                        lastControl = c1;
+                        currentPoint = p;
+                        break;
+                    }
+                    case 'A':
+                    {
+                        float rx = pr.ReadNumber();
+                        float ry = pr.ReadNumber();
+                        float angle = pr.ReadNumber();
+                        bool largeArc = pr.ReadFlag();
+                        bool sweep = pr.ReadFlag();
+                        var p = new PointF(pr.ReadNumber(), pr.ReadNumber());
+                        if (isRel) p = Add(currentPoint, p);
+
                         AddArcToPath(gp, currentPoint, p, rx, ry, angle, largeArc, sweep);
                         currentPoint = p;
+                        break;
                     }
-                    break;
-                case 'Z':
-                    gp.CloseFigure();
-                    currentPoint = startPoint;
-                    break;
-            }
+                    case 'Z':
+                    {
+                        gp.CloseFigure();
+                        currentPoint = startPoint;
+                        break;
+                    }
+                }
             }
             catch (Exception)
             {
-                // Malformed path data - stop parsing this path, keep partial geometry.
+                // Malformed path data - stop parsing cleanly, keep partial geometry.
                 break;
             }
         }
         return gp;
     }
-    
-    // ARC to Bezier conversion is complex, implementing simplified version or standard algorithm.
+
     private static void AddArcToPath(GraphicsPath gp, PointF start, PointF end, float rx, float ry, float angle, bool largeArc, bool sweep)
     {
-        if (rx == 0 || ry == 0) { gp.AddLine(start, end); return; }
-        
-        rx = Math.Abs(rx); 
+        if (Math.Abs(start.X - end.X) < 1e-6f && Math.Abs(start.Y - end.Y) < 1e-6f)
+            return;
+
+        if (Math.Abs(rx) < 1e-6f || Math.Abs(ry) < 1e-6f)
+        {
+            gp.AddLine(start, end);
+            return;
+        }
+
+        rx = Math.Abs(rx);
         ry = Math.Abs(ry);
         angle = angle * (float)(Math.PI / 180.0);
-        
+
         float cosAngle = (float)Math.Cos(angle);
         float sinAngle = (float)Math.Sin(angle);
 
-        // Step 1: Transform to local coordinates
         float dx2 = (start.X - end.X) / 2.0f;
         float dy2 = (start.Y - end.Y) / 2.0f;
         float x1 = cosAngle * dx2 + sinAngle * dy2;
         float y1 = -sinAngle * dx2 + cosAngle * dy2;
 
-        // Ensure radii are large enough
-        float radiiCheck = x1*x1/(rx*rx) + y1*y1/(ry*ry);
-        if (radiiCheck > 1) {
+        float radiiCheck = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry);
+        if (radiiCheck > 1)
+        {
             float scale = (float)Math.Sqrt(radiiCheck);
             rx *= scale;
             ry *= scale;
         }
 
-        // Step 2: Calculate Center
+        float denom = (rx * rx * y1 * y1) + (ry * ry * x1 * x1);
+        if (denom <= 1e-12f)
+        {
+            gp.AddLine(start, end);
+            return;
+        }
+
         float sign = (largeArc == sweep) ? -1 : 1;
-        float sq = ((rx*rx * ry*ry) - (rx*rx * y1*y1) - (ry*ry * x1*x1)) / ((rx*rx * y1*y1) + (ry*ry * x1*x1));
-        sq = (sq < 0) ? 0 : sq;
+        float sq = ((rx * rx * ry * ry) - (rx * rx * y1 * y1) - (ry * ry * x1 * x1)) / denom;
+        sq = Math.Max(0f, sq);
         float coef = sign * (float)Math.Sqrt(sq);
         float cx1 = coef * ((rx * y1) / ry);
         float cy1 = coef * -((ry * x1) / rx);
@@ -1023,7 +1657,6 @@ public class SvgImporter
         float cx = cosAngle * cx1 - sinAngle * cy1 + (start.X + end.X) / 2.0f;
         float cy = sinAngle * cx1 + cosAngle * cy1 + (start.Y + end.Y) / 2.0f;
 
-        // Step 3: Calculate Angles
         float ux = (x1 - cx1) / rx;
         float uy = (y1 - cy1) / ry;
         float vx = (-x1 - cx1) / rx;
@@ -1031,38 +1664,46 @@ public class SvgImporter
 
         float startAngle = VectorAngle(1, 0, ux, uy);
         float dAngle = VectorAngle(ux, uy, vx, vy);
-        
+
         if (sweep && dAngle < 0) dAngle += (float)(Math.PI * 2);
         if (!sweep && dAngle > 0) dAngle -= (float)(Math.PI * 2);
 
-        // Step 4: Add Segments (approximating with Beziers)
-        int segments = (int)Math.Ceiling(Math.Abs(dAngle) / (Math.PI / 2.0));
+        int segments = Math.Max(1, (int)Math.Ceiling(Math.Abs(dAngle) / (Math.PI / 2.0)));
         float delta = dAngle / segments;
-        float t = (float)(8.0 / 3.0 * Math.Sin(delta / 4.0) * Math.Sin(delta / 4.0) / Math.Sin(delta / 2.0));
-        
+        if (Math.Abs(delta) < 1e-6f) return;
+
+        float sinHalf = (float)Math.Sin(delta / 2.0);
+        if (Math.Abs(sinHalf) < 1e-8f)
+        {
+            gp.AddLine(start, end);
+            return;
+        }
+
+        float t = (float)(8.0 / 3.0 * Math.Sin(delta / 4.0) * Math.Sin(delta / 4.0) / sinHalf);
+
         float cosTheta = (float)Math.Cos(startAngle);
         float sinTheta = (float)Math.Sin(startAngle);
-        
+
         for (int i = 0; i < segments; i++)
         {
             float theta2 = startAngle + delta;
             float cosTheta2 = (float)Math.Cos(theta2);
             float sinTheta2 = (float)Math.Sin(theta2);
-            
+
             var p0 = new PointF(cx + cosAngle * rx * cosTheta - sinAngle * ry * sinTheta,
                                 cy + sinAngle * rx * cosTheta + cosAngle * ry * sinTheta);
-            
+
             var pe = new PointF(cx + cosAngle * rx * cosTheta2 - sinAngle * ry * sinTheta2,
                                 cy + sinAngle * rx * cosTheta2 + cosAngle * ry * sinTheta2);
 
             var cp1 = new PointF(p0.X - t * (cosAngle * rx * sinTheta + sinAngle * ry * cosTheta),
                                  p0.Y - t * (sinAngle * rx * sinTheta - cosAngle * ry * cosTheta));
-                                 
+
             var cp2 = new PointF(pe.X + t * (cosAngle * rx * sinTheta2 + sinAngle * ry * cosTheta2),
                                  pe.Y + t * (sinAngle * rx * sinTheta2 - cosAngle * ry * cosTheta2));
-            
+
             gp.AddBezier(p0, cp1, cp2, pe);
-            
+
             startAngle = theta2;
             cosTheta = cosTheta2;
             sinTheta = sinTheta2;
@@ -1075,83 +1716,56 @@ public class SvgImporter
         float det = uX * vY - uY * vX;
         return (float)Math.Atan2(det, dot);
     }
-    
-    private static List<string> TokenizePath(string d)
-    {
-        var tokens = new List<string>();
-        // Regex to split by command letter or space/comma
-        // Commands: M L H V C S Q T A Z (case insensitive)
-        // Numbers: floats
-        string pattern = @"([a-zA-Z])|([-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?)";
-        
-        foreach (Match m in Regex.Matches(d, pattern))
-        {
-            if (!string.IsNullOrEmpty(m.Value))
-            {
-                tokens.Add(m.Value);
-            }
-        }
-        return tokens;
-    }
 
     private static PointF Add(PointF a, PointF b) => new PointF(a.X + b.X, a.Y + b.Y);
-
 
     // --- Dimension Parsing ---
 
     private static float ParseDimension(string? s, float def)
     {
-        if (string.IsNullOrEmpty(s)) return def;
+        if (string.IsNullOrWhiteSpace(s)) return def;
         s = s.Trim();
-        if (s.EndsWith("px")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : def;
-        if (s.EndsWith("mm")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 3.7795f : def; // 96 dpi
-        if (s.EndsWith("cm")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 37.795f : def;
-        if (s.EndsWith("in")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 96f : def;
-        if (s.EndsWith("pt")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 1.3333f : def; // 96/72
-        if (s.EndsWith("%")) return def; // Not supported properly without context, return default or 0? 
-        
+        string lower = s.ToLowerInvariant();
+        if (lower.EndsWith("px")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : def;
+        if (lower.EndsWith("mm")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * (96.0f / 25.4f) : def;
+        if (lower.EndsWith("cm")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * (960.0f / 25.4f) : def;
+        if (lower.EndsWith("in")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 96.0f : def;
+        if (lower.EndsWith("pt")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * (96.0f / 72.0f) : def;
+        if (lower.EndsWith("pc")) return float.TryParse(s.Substring(0, s.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * 16.0f : def;
+        if (lower.EndsWith("%")) return def;
+
         if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float res)) return res;
         return def;
     }
 
     private static float[] ParseNumbers(string s)
     {
-        if (string.IsNullOrEmpty(s)) return new float[0];
-        
+        if (string.IsNullOrEmpty(s)) return Array.Empty<float>();
+
         var list = new List<float>();
-         string pattern = @"([-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?)";
-         foreach (Match m in Regex.Matches(s, pattern))
-         {
-             if (float.TryParse(m.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float val))
-                 list.Add(val);
-         }
-         return list.ToArray();
+        string pattern = @"([-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?)";
+        foreach (Match m in Regex.Matches(s, pattern))
+        {
+            if (float.TryParse(m.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float val))
+                list.Add(val);
+        }
+        return list.ToArray();
     }
-    
+
     // --- Transform Parsing ---
-    
+
     private static Matrix ParseTransform(string t)
     {
-        // format: translate(x,y) rotate(a) scale(sx,sy) ...
         var mat = new Matrix();
         if (string.IsNullOrWhiteSpace(t)) return mat;
-        
-        // Regex to get "func(args)"
+
         var matches = FuncRegex.Matches(t);
-        
-        // Transforms are applied: if string is "T R S", effect is T * R * S * point.
-        // Matrix multiplication in GDI+ (and accumulation):
-        // Matrix order is Prepend by default or Append?
-        // Svg: "transform lists are effectively processed right to left".
-        // But if I have a matrix M, and I process "translate", I want M' = M * T.
-        // Let's stick to standard append order logic.
-        
         foreach (Match m in matches)
         {
             string name = m.Groups[1].Value.ToLower();
             string args = m.Groups[2].Value;
             var nums = ParseNumbers(args);
-            
+
             switch (name)
             {
                 case "matrix":
@@ -1188,28 +1802,24 @@ public class SvgImporter
         }
         return mat;
     }
+
     private static string ValidateFont(string? fontFamily)
     {
         if (string.IsNullOrEmpty(fontFamily)) return "Arial";
-        
-        // Remove quotes if present
+
         fontFamily = fontFamily.Trim('\'', '"');
-        
-        // Common generic names map
+
         if (fontFamily.Equals("sans-serif", StringComparison.OrdinalIgnoreCase)) return FontFamily.GenericSansSerif.Name;
         if (fontFamily.Equals("serif", StringComparison.OrdinalIgnoreCase)) return FontFamily.GenericSerif.Name;
         if (fontFamily.Equals("monospace", StringComparison.OrdinalIgnoreCase)) return FontFamily.GenericMonospace.Name;
 
         try
         {
-            using (var ff = new FontFamily(fontFamily))
-            {
-                return ff.Name;
-            }
+            using var ff = new FontFamily(fontFamily);
+            return ff.Name;
         }
         catch
         {
-            // Fallback
             return "Arial";
         }
     }
