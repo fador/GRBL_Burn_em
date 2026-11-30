@@ -23,35 +23,32 @@ public class DebugCodeForm : Form
     {
         this.Text = "Generated G-Code Output";
         this.Size = new Size(600, 500);
+        this.MinimumSize = new Size(360, 260);
         this.StartPosition = FormStartPosition.CenterParent;
 
         _txtGCode = new TextBox
         {
             Multiline = true,
             ScrollBars = ScrollBars.Vertical,
-            Dock = DockStyle.Top,
-            Height = 400,
+            Dock = DockStyle.Fill,
             ReadOnly = true,
             Font = new Font("Consolas", 10)
         };
 
-        _btnSave = new Button { Text = "Save to File", Location = new Point(10, 410), Width = 100 };
-        _btnClose = new Button { Text = "Close", Location = new Point(480, 410), Width = 100 };
+        var bottomPanel = new Panel { Dock = DockStyle.Bottom, Height = 44 };
+        _btnSave = new Button { Text = "Save to File", Location = new Point(10, 8), Width = 100, Anchor = AnchorStyles.Top | AnchorStyles.Left };
+        _btnClose = new Button { Text = "Close", DialogResult = DialogResult.Cancel, Location = new Point(bottomPanel.ClientSize.Width - 110, 8), Width = 100, Anchor = AnchorStyles.Top | AnchorStyles.Right };
 
         _btnSave.Click += BtnSave_Click;
         _btnClose.Click += (s, e) => this.Close();
 
+        bottomPanel.Controls.Add(_btnSave);
+        bottomPanel.Controls.Add(_btnClose);
+
         this.Controls.Add(_txtGCode);
-        this.Controls.Add(_btnSave);
-        this.Controls.Add(_btnClose);
-        
-        // Resize handling
-        this.Resize += (s, e) => {
-            _txtGCode.Height = this.ClientSize.Height - 50;
-            _btnSave.Top = this.ClientSize.Height - 40;
-            _btnClose.Top = this.ClientSize.Height - 40;
-            _btnClose.Left = this.ClientSize.Width - 110;
-        };
+        this.Controls.Add(bottomPanel);
+        _txtGCode.BringToFront();
+        this.CancelButton = _btnClose;
     }
 
     private void BtnSave_Click(object? sender, EventArgs e)
@@ -61,7 +58,7 @@ public class DebugCodeForm : Form
             Filter = "G-Code files (*.nc;*.gcode)|*.nc;*.gcode|All files (*.*)|*.*",
             FileName = "output.nc"
         };
-        
+
         if (sfd.ShowDialog() == DialogResult.OK)
         {
             File.WriteAllText(sfd.FileName, _txtGCode.Text);

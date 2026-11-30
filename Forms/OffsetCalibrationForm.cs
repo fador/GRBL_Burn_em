@@ -78,6 +78,7 @@ public partial class OffsetCalibrationForm : Form
     {
         Text = "Head-Mounted Camera Offset Calibration";
         Size = new Size(780, 620);
+        MinimumSize = new Size(760, 600);
         StartPosition = FormStartPosition.CenterParent;
 
         var mainLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
@@ -87,7 +88,10 @@ public partial class OffsetCalibrationForm : Form
         _picPreview = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.Black };
         mainLayout.Controls.Add(_picPreview, 0, 0);
 
-        var sidePanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 13, Padding = new Padding(8) };
+        var sidePanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 13, Padding = new Padding(8), AutoScroll = true };
+        sidePanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        for (int r = 0; r < 13; r++)
+            sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _lblInfo = new Label { Text = "Checking calibration status...", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, AutoSize = true };
         sidePanel.Controls.Add(_lblInfo, 0, 0);
@@ -110,7 +114,7 @@ public partial class OffsetCalibrationForm : Form
         _btnChArUco.Click += async (s, e) => await AutoCalibrate();
         sidePanel.Controls.Add(_btnChArUco, 0, 2);
 
-        var sep = new Label { Text = "--- or ---", TextAlign = ContentAlignment.MiddleCenter, Height = 22 };
+        var sep = new Label { Text = "--- or ---", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Height = 22 };
         sidePanel.Controls.Add(sep, 0, 3);
 
         // Manual controls
@@ -362,7 +366,7 @@ public partial class OffsetCalibrationForm : Form
         UpdateManualOffset();
         _btnSave.Enabled = true;
         _btnLockOffset.Enabled = false;
-        _lblInfo.Text = $"Offset locked: ({_offsetX:F1}, {_offsetY:F1}) mm. Enter height manually if needed, then Save.";
+        _lblInfo.Text = $"Offset locked: ({_offsetX:F1}, {_offsetY:F1}) mm. Click Save Offset to apply.";
     }
 
     private void SaveOffset()

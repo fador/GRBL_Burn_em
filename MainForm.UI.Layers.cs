@@ -40,8 +40,7 @@ public partial class MainForm
             };
             
             // Tooltip for Layer Info
-            var tt = new ToolTip();
-            tt.SetToolTip(btn, $"{layer.Name}\nS:{layer.Speed} P:{layer.Power}% ({layer.Mode})");
+            _toolTip.SetToolTip(btn, $"{layer.Name}\nS:{layer.Speed} P:{layer.Power}% ({layer.Mode})");
 
             btn.MouseUp += (s, e) => 
             {
@@ -65,7 +64,7 @@ public partial class MainForm
             btn.DoubleClick += (s, e) => 
             {
                  using var dlg = new LayerSettingsForm(layer);
-                 if (dlg.ShowDialog() == DialogResult.OK)
+                 if (dlg.ShowDialog(this) == DialogResult.OK)
                  {
                      layer.Name = dlg.LayerName;
                      layer.Color = dlg.LayerColor;
@@ -74,7 +73,7 @@ public partial class MainForm
                      layer.Mode = dlg.LayerMode;
                      
                      btn.BackColor = layer.Color;
-                     tt.SetToolTip(btn, $"{layer.Name}\nS:{layer.Speed} P:{layer.Power}% ({layer.Mode})");
+                     _toolTip.SetToolTip(btn, $"{layer.Name}\nS:{layer.Speed} P:{layer.Power}% ({layer.Mode})");
                      _workbench.Invalidate();
                      UpdateSelectedObjects();
                  }

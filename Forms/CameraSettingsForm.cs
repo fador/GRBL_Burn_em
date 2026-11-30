@@ -23,7 +23,8 @@ namespace grbl_burn_em.Forms
         {
             this.Text = "Camera Settings";
             this.Size = new System.Drawing.Size(460, 700);
-            this.StartPosition = FormStartPosition.CenterScreen;
+            this.MinimumSize = new System.Drawing.Size(360, 500);
+            this.StartPosition = FormStartPosition.CenterParent;
 
             _cameraControl = new CameraControl
             {

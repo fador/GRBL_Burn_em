@@ -71,6 +71,8 @@ namespace grbl_burn_em.Forms
             topFlow.Controls.Add(_cmbShapeType);
             leftPanel.Controls.Add(topFlow, 0, 0);
 
+            var middleHost = new Panel { Dock = DockStyle.Fill };
+
             // Properties
             _propertyGrid = new PropertyGrid
             {
@@ -86,7 +88,7 @@ namespace grbl_burn_em.Forms
                  }
                  UpdatePreview();
             };
-            leftPanel.Controls.Add(_propertyGrid, 0, 1);
+            middleHost.Controls.Add(_propertyGrid);
 
             // Custom Panel (Hidden by default)
             _customPanel = new FlowLayoutPanel 
@@ -99,12 +101,12 @@ namespace grbl_burn_em.Forms
             };
             
             _customPanel.Controls.Add(new Label { Text = "Formulas (x=..., y=...)", AutoSize = true });
-            _txtFormula = new TextBox { Multiline = true, Height = 100, Width = 230, ScrollBars = ScrollBars.Vertical, Text = "x = t * cos(t)\r\ny = t * sin(t)", AcceptsReturn = true };
+            _txtFormula = new TextBox { Multiline = true, Height = 100, Width = 210, ScrollBars = ScrollBars.Vertical, Text = "x = t * cos(t)\r\ny = t * sin(t)", AcceptsReturn = true };
             _txtFormula.TextChanged += UpdateCustomParams;
             _customPanel.Controls.Add(_txtFormula);
             
             _customPanel.Controls.Add(new Label { Text = "Variables (a=5; b=10)", AutoSize = true });
-            _txtDefinitions = new TextBox { Width = 230, Text = "a=10" };
+            _txtDefinitions = new TextBox { Width = 210, Text = "a=10" };
             _txtDefinitions.TextChanged += UpdateCustomParams;
             _customPanel.Controls.Add(_txtDefinitions);
             
@@ -139,7 +141,8 @@ namespace grbl_burn_em.Forms
             };
             _customPanel.Controls.Add(lblHelp);
 
-            leftPanel.Controls.Add(_customPanel, 0, 1); // Add to same cell as PropertyGrid
+            middleHost.Controls.Add(_customPanel);
+            leftPanel.Controls.Add(middleHost, 0, 1);
 
             // Buttons
             var btnPanel = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill, AutoSize = true };

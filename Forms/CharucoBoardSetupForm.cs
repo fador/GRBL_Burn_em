@@ -48,6 +48,10 @@ public partial class CharucoBoardSetupForm : Form
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60));
+        for (int r = 0; r < 6; r++)
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         layout.Controls.Add(new Label { Text = "Dictionary:", TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
         _cmbDict = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
@@ -94,6 +98,8 @@ public partial class CharucoBoardSetupForm : Form
         layout.SetColumnSpan(pnlOk, 2);
         layout.Controls.Add(pnlOk, 0, 7);
 
+        AcceptButton = _btnOk;
+        CancelButton = _btnCancel;
         Controls.Add(layout);
     }
 

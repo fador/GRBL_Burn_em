@@ -60,6 +60,7 @@ public partial class LensCalibrationForm : Form
     {
         Text = "Lens Calibration (ChArUco)";
         Size = new Size(900, 780);
+        MinimumSize = new Size(820, 620);
         StartPosition = FormStartPosition.CenterParent;
 
         var mainLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
@@ -70,15 +71,16 @@ public partial class LensCalibrationForm : Form
         mainLayout.Controls.Add(_picPreview, 0, 0);
 
         var sidePanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9, Padding = new Padding(10), AutoScroll = true };
+        sidePanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 165));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-        sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-        sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _lblCount = new Label { Text = "0 views captured (need 6+)", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
         sidePanel.Controls.Add(_lblCount, 0, 0);
@@ -121,7 +123,7 @@ public partial class LensCalibrationForm : Form
         _btnAutoCapture.Click += async (s, e) => await AutoCapture();
         sidePanel.Controls.Add(_btnAutoCapture, 0, 4);
 
-        var pnlBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
+        var pnlBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
         _btnCalibrate = new Button { Text = "Calibrate", Width = 80, Height = 30, Enabled = false };
         _btnCalibrate.Click += (s, e) => RunCalibration();
         var btnSingleCal = new Button { Text = "Quick Calib", Width = 85, Height = 30, BackColor = Color.LightBlue };
@@ -130,7 +132,7 @@ public partial class LensCalibrationForm : Form
         _btnSave.Click += (s, e) => SaveCalibration();
         _btnCancelScan = new Button { Text = "Stop", Width = 60, Height = 30, Enabled = false };
         _btnCancelScan.Click += (s, e) => { _captureCancelled = true; _captureCts?.Cancel(); };
-        var btnClose = new Button { Text = "Close", Width = 60, Height = 30 };
+        var btnClose = new Button { Text = "Close", Width = 60, Height = 30, DialogResult = DialogResult.Cancel };
         btnClose.Click += (s, e) => { _captureCancelled = true; _captureCts?.Cancel(); Close(); };
         pnlBtns.Controls.Add(_btnCalibrate);
         pnlBtns.Controls.Add(btnSingleCal);
@@ -138,15 +140,15 @@ public partial class LensCalibrationForm : Form
         pnlBtns.Controls.Add(_btnCancelScan);
         pnlBtns.Controls.Add(btnClose);
         sidePanel.Controls.Add(pnlBtns, 0, 5);
+        CancelButton = btnClose;
 
         _lblResults = new Label { Text = "", Dock = DockStyle.Fill, TextAlign = ContentAlignment.TopCenter };
         sidePanel.Controls.Add(_lblResults, 0, 6);
 
         sidePanel.Controls.Add(new Label { Text = "Tip: Move machine so board is in camera view, then use Auto Capture.\nEmulator: check 'Draw ChArUco board' and set board Y=0.", Font = new Font("Arial", 7), ForeColor = Color.Gray, AutoSize = true }, 0, 7);
 
-        var movePanel = new Panel { Dock = DockStyle.Fill };
-        var moveLayout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
-        moveLayout.Controls.Add(new Label { Text = "Go to:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft });
+        var moveLayout = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
+        moveLayout.Controls.Add(new Label { Text = "Go to:", AutoSize = true, Margin = new Padding(0, 5, 3, 0), TextAlign = ContentAlignment.MiddleLeft });
         var nudGoX = new NumericUpDown { Minimum = -5000, Maximum = 5000, DecimalPlaces = 1, Width = 55, Value = 0 };
         var nudGoY = new NumericUpDown { Minimum = -5000, Maximum = 5000, DecimalPlaces = 1, Width = 55, Value = 0 };
         var btnGo = new Button { Text = "Go", Width = 40, Height = 23 };
@@ -163,8 +165,7 @@ public partial class LensCalibrationForm : Form
         moveLayout.Controls.Add(nudGoY);
         moveLayout.Controls.Add(btnGo);
         moveLayout.Controls.Add(btnCenter);
-        movePanel.Controls.Add(moveLayout);
-        sidePanel.Controls.Add(movePanel, 0, 8);
+        sidePanel.Controls.Add(moveLayout, 0, 8);
 
         mainLayout.Controls.Add(sidePanel, 1, 0);
         Controls.Add(mainLayout);

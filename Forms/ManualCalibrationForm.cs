@@ -46,7 +46,7 @@ public partial class ManualCalibrationForm : Form
     private void InitializeComponent()
     {
         Text = "Manual Calibration Entry";
-        Size = new Size(380, 480);
+        Size = new Size(390, 530);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
@@ -77,22 +77,24 @@ public partial class ManualCalibrationForm : Form
 
         _nudImgW = new NumericUpDown { Minimum = 1, Maximum = 100000, Value = 1280, Width = 80 };
         _nudImgH = new NumericUpDown { Minimum = 1, Maximum = 100000, Value = 960, Width = 80 };
-        var imgPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
-        imgPanel.Controls.Add(new Label { Text = "W:" });
+        var imgPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
+        imgPanel.Controls.Add(new Label { Text = "W:", AutoSize = true, Margin = new Padding(3, 6, 3, 3) });
         imgPanel.Controls.Add(_nudImgW);
-        imgPanel.Controls.Add(new Label { Text = " H:" });
+        imgPanel.Controls.Add(new Label { Text = " H:", AutoSize = true, Margin = new Padding(3, 6, 3, 3) });
         imgPanel.Controls.Add(_nudImgH);
         layout.SetColumnSpan(imgPanel, 2);
         layout.Controls.Add(imgPanel, 0, 12);
 
-        var btnPanel = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(10) };
-        var btnOk = new Button { Text = "Save", Width = 80 };
+        var btnPanel = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10) };
+        var btnOk = new Button { Text = "Save", Width = 80, DialogResult = DialogResult.OK };
         btnOk.Click += (s, e) => { SaveAndClose(); };
-        var btnCancel = new Button { Text = "Cancel", Width = 80 };
+        var btnCancel = new Button { Text = "Cancel", Width = 80, DialogResult = DialogResult.Cancel };
         btnCancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
         btnPanel.Controls.Add(btnCancel);
         btnPanel.Controls.Add(btnOk);
 
+        AcceptButton = btnOk;
+        CancelButton = btnCancel;
         Controls.Add(layout);
         Controls.Add(btnPanel);
     }

@@ -55,7 +55,7 @@ namespace grbl_burn_em.Forms
         private void InitializeComponent()
         {
             this.Text = "Scale Layer Output";
-            this.Size = new Size(350, 250);
+            this.Size = new Size(360, 290);
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
             this.MinimizeBox = false;

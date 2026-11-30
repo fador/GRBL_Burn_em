@@ -17,6 +17,7 @@ public partial class MainForm
         {
             var version = Assembly.GetExecutingAssembly().GetName().Version;
             this.Text = $"GRBL Burn'Em Laser Control Software v{version?.Major}.{version?.Minor}";
+            this.MinimumSize = new Size(800, 560);
             
             try
             {
@@ -262,6 +263,8 @@ public partial class MainForm
                 Width = 60,
                 BackColor = SystemColors.ControlLight,
                 FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                AutoScroll = true,
                 Padding = new Padding(5)
             };
             InitializeTools();
@@ -547,7 +550,7 @@ public partial class MainForm
             _rightTabControl.TabPages.Add(tabLayers);
 
             var tabControl = new TabPage("Control");
-            var pnlControl = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, AutoScroll = true, Padding = new Padding(10) };
+            var pnlControl = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(10) };
             
             var grpJog = new GroupBox { Text = "Jog", Width = 250, Height = 120 };
             var gridJog = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3 };

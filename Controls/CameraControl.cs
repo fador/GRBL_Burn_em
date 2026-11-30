@@ -71,13 +71,22 @@ namespace grbl_burn_em.Controls
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // Full width column
 
             // 1. Device Selection
-            var pnlDevice = new FlowLayoutPanel { Dock = DockStyle.Top, FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
-            pnlDevice.Controls.Add(new Label { Text = "Camera Device:", AutoSize = true });
-            _cmbDevices = new ComboBox { Width = 300, DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right };
-            pnlDevice.Controls.Add(_cmbDevices);
+            var pnlDevice = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                ColumnCount = 1,
+                RowCount = 3,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Margin = new Padding(0, 0, 0, 6)
+            };
+            pnlDevice.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            pnlDevice.Controls.Add(new Label { Text = "Camera Device:", AutoSize = true }, 0, 0);
+            _cmbDevices = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
+            pnlDevice.Controls.Add(_cmbDevices, 0, 1);
             var btnRefresh = new Button { Text = "Refresh List", Width = 100 };
             btnRefresh.Click += (s, e) => RefreshDevices();
-            pnlDevice.Controls.Add(btnRefresh);
+            pnlDevice.Controls.Add(btnRefresh, 0, 2);
             layout.Controls.Add(pnlDevice);
 
             // 2. Start/Stop

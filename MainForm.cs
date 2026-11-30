@@ -24,7 +24,7 @@ public partial class MainForm : Form
     private FlowLayoutPanel _layerPanel = null!;
     private FlowLayoutPanel _toolsPanel = null!;
     private GroupBox _controlPanel = null!;
-    private FlowLayoutPanel _topToolbarPanel = null!;
+    private TableLayoutPanel _topToolbarPanel = null!;
 
     private bool _isUpdatingSelection = false;
     private bool _isUpdatingUI = false;

@@ -9,16 +9,32 @@ public partial class MainForm
 {
     private void InitializeTopToolbar()
     {
-        _topToolbarPanel = new FlowLayoutPanel
+        _topToolbarPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            FlowDirection = FlowDirection.TopDown,
-            BackColor = Color.FromName("Control")
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            BackColor = SystemColors.Control
         };
+        _topToolbarPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        _topToolbarPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _topToolbarPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _topToolbarPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         
         // Row 1: Properties
-        var tsRow2 = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top };
+        var tsRow2 = new ToolStrip
+        {
+            GripStyle = ToolStripGripStyle.Hidden,
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            Stretch = true,
+            CanOverflow = true,
+            Margin = Padding.Empty
+        };
         
         tsRow2.Items.Add(new ToolStripLabel("X:"));
         _nudPosX = new NumericUpDown { Width = 60, DecimalPlaces = 2, Minimum = -100000, Maximum = 100000, Increment = 10 };
@@ -44,10 +60,19 @@ public partial class MainForm
         _lblLayerInfo = new ToolStripLabel("-");
         tsRow2.Items.Add(_lblLayerInfo);
         
-        _topToolbarPanel.Controls.Add(tsRow2);
+        _topToolbarPanel.Controls.Add(tsRow2, 0, 0);
         
-        // Row 2: Text Controls (shown contextually when a LaserText is selected)
-        _tsTextRow = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top, Visible = false };
+        // Row 2: Text Controls (shown contextually on its own line when a LaserText is selected)
+        _tsTextRow = new ToolStrip
+        {
+            GripStyle = ToolStripGripStyle.Hidden,
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            Stretch = true,
+            CanOverflow = true,
+            Margin = Padding.Empty,
+            Visible = false
+        };
         var tsRow3 = _tsTextRow;
         
         tsRow3.Items.Add(new ToolStripLabel("Text:"));
@@ -73,11 +98,20 @@ public partial class MainForm
         tsRow3.Items.Add(_btnItalic);
         
         // Row 3: Text-on-Path Controls (shown contextually when selected text is attached to a path)
-        _tsPathRow = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top, Visible = false };
+        _tsPathRow = new ToolStrip
+        {
+            GripStyle = ToolStripGripStyle.Hidden,
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            Stretch = true,
+            CanOverflow = true,
+            Margin = Padding.Empty,
+            Visible = false
+        };
         var tsRow4 = _tsPathRow;
         
         tsRow4.Items.Add(new ToolStripLabel("Path Pos:"));
-        _trkPathOffset = new TrackBar { Width = 200, Minimum = 0, Maximum = 1000, TickStyle = TickStyle.None, Height = 20 };
+        _trkPathOffset = new TrackBar { AutoSize = false, Width = 160, Minimum = 0, Maximum = 1000, TickStyle = TickStyle.None, Height = 22 };
         tsRow4.Items.Add(new ToolStripControlHost(_trkPathOffset));
         
         tsRow4.Items.Add(new ToolStripLabel("V-Offset:"));
@@ -95,8 +129,8 @@ public partial class MainForm
         _cmbWarpMethod.Items.AddRange(new object[] { "Stretch", "Align" });
         tsRow4.Items.Add(_cmbWarpMethod);
         
-        _topToolbarPanel.Controls.Add(tsRow3);
-        _topToolbarPanel.Controls.Add(tsRow4);
+        _topToolbarPanel.Controls.Add(tsRow3, 0, 1);
+        _topToolbarPanel.Controls.Add(tsRow4, 0, 2);
         
         this.Controls.Add(_topToolbarPanel); 
         

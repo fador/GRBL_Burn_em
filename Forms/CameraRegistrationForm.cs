@@ -57,47 +57,61 @@ public partial class CameraRegistrationForm : Form
     private void InitializeComponent()
     {
         Text = "Camera Registration (Stationary)";
-        Size = new Size(750, 600);
+        Size = new Size(780, 600);
+        MinimumSize = new Size(760, 560);
         StartPosition = FormStartPosition.CenterParent;
 
         var mainLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-        mainLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 70));
-        mainLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));
+        mainLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
+        mainLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
 
         _picPreview = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.Black };
         mainLayout.Controls.Add(_picPreview, 0, 0);
 
-        var sidePanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9, Padding = new Padding(10) };
-        sidePanel.Controls.Add(new Label { Text = "Board World Position:", Font = new Font("Arial", 10, FontStyle.Bold), AutoSize = true }, 0, 0);
-        sidePanel.Controls.Add(new Label { Text = "X (mm):", TextAlign = ContentAlignment.MiddleLeft }, 0, 1);
+        var sidePanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(10), AutoScroll = true };
+        sidePanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        sidePanel.Controls.Add(new Label { Text = "Board World Position:", Font = new Font("Arial", 10, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, 0, 0, 4) }, 0, 0);
+
+        var boardCoords = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 3, Margin = new Padding(0, 0, 0, 6) };
+        boardCoords.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        boardCoords.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        boardCoords.Controls.Add(new Label { Text = "X (mm):", AutoSize = true, Anchor = AnchorStyles.Left, TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
         _nudBoardX = new NumericUpDown { Minimum = -5000, Maximum = 5000, DecimalPlaces = 2, Dock = DockStyle.Fill };
-        sidePanel.Controls.Add(_nudBoardX, 0, 1);
+        boardCoords.Controls.Add(_nudBoardX, 1, 0);
 
-        sidePanel.Controls.Add(new Label { Text = "Y (mm):", TextAlign = ContentAlignment.MiddleLeft }, 0, 2);
+        boardCoords.Controls.Add(new Label { Text = "Y (mm):", AutoSize = true, Anchor = AnchorStyles.Left, TextAlign = ContentAlignment.MiddleLeft }, 0, 1);
         _nudBoardY = new NumericUpDown { Minimum = -5000, Maximum = 5000, DecimalPlaces = 2, Dock = DockStyle.Fill };
-        sidePanel.Controls.Add(_nudBoardY, 0, 2);
+        boardCoords.Controls.Add(_nudBoardY, 1, 1);
 
-        sidePanel.Controls.Add(new Label { Text = "Rotation (deg):", TextAlign = ContentAlignment.MiddleLeft }, 0, 3);
+        boardCoords.Controls.Add(new Label { Text = "Rotation (deg):", AutoSize = true, Anchor = AnchorStyles.Left, TextAlign = ContentAlignment.MiddleLeft }, 0, 2);
         _nudBoardRot = new NumericUpDown { Minimum = -360, Maximum = 360, DecimalPlaces = 1, Dock = DockStyle.Fill };
-        sidePanel.Controls.Add(_nudBoardRot, 0, 3);
+        boardCoords.Controls.Add(_nudBoardRot, 1, 2);
+        sidePanel.Controls.Add(boardCoords, 0, 1);
 
-        _lblStatus = new Label { Text = "Ready", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, AutoSize = false, Height = 40 };
-        sidePanel.Controls.Add(_lblStatus, 0, 4);
+        _lblStatus = new Label { Text = "Ready", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, AutoSize = false, Height = 36 };
+        sidePanel.Controls.Add(_lblStatus, 0, 2);
 
         _btnCompute = new Button { Text = "Compute Registration", Dock = DockStyle.Fill, Height = 40 };
         _btnCompute.Click += (s, e) => ComputeRegistration();
-        sidePanel.Controls.Add(_btnCompute, 0, 5);
+        sidePanel.Controls.Add(_btnCompute, 0, 3);
 
-        _lblResults = new Label { Text = "", Dock = DockStyle.Fill, TextAlign = ContentAlignment.TopCenter, AutoSize = false, Height = 100 };
-        sidePanel.Controls.Add(_lblResults, 0, 6);
+        _lblResults = new Label { Text = "", Dock = DockStyle.Fill, TextAlign = ContentAlignment.TopCenter, AutoSize = false, MinimumSize = new Size(0, 80) };
+        sidePanel.Controls.Add(_lblResults, 0, 4);
 
-        _btnSave = new Button { Text = "Save", Dock = DockStyle.Fill, Enabled = false };
+        _btnSave = new Button { Text = "Save", Dock = DockStyle.Fill, Height = 34, Enabled = false };
         _btnSave.Click += (s, e) => SaveRegistration();
-        sidePanel.Controls.Add(_btnSave, 0, 7);
+        sidePanel.Controls.Add(_btnSave, 0, 5);
 
-        var movePanel = new Panel { Dock = DockStyle.Fill };
-        var moveLayout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
-        moveLayout.Controls.Add(new Label { Text = "Go to:", AutoSize = true });
+        var moveLayout = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
+        moveLayout.Controls.Add(new Label { Text = "Go to:", AutoSize = true, Margin = new Padding(0, 5, 3, 0) });
         var goX = new NumericUpDown { Minimum = -5000, Maximum = 5000, DecimalPlaces = 1, Width = 55, Value = 0 };
         var goY = new NumericUpDown { Minimum = -5000, Maximum = 5000, DecimalPlaces = 1, Width = 55, Value = 0 };
         var btnGo = new Button { Text = "Go", Width = 40, Height = 23 };
@@ -111,8 +125,7 @@ public partial class CameraRegistrationForm : Form
         moveLayout.Controls.Add(goX);
         moveLayout.Controls.Add(goY);
         moveLayout.Controls.Add(btnGo);
-        movePanel.Controls.Add(moveLayout);
-        sidePanel.Controls.Add(movePanel, 0, 8);
+        sidePanel.Controls.Add(moveLayout, 0, 6);
 
         mainLayout.Controls.Add(sidePanel, 1, 0);
         Controls.Add(mainLayout);

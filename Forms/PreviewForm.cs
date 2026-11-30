@@ -200,6 +200,7 @@ public class PreviewForm : Form
     {
         this.Text = "Laser Preview (OpenGL)";
         this.Size = new Size(1000, 700);
+        this.MinimumSize = new Size(760, 500);
         this.StartPosition = FormStartPosition.CenterParent;
 
         _split = new SplitContainer { Dock = DockStyle.Fill, SplitterDistance = 100, FixedPanel = FixedPanel.Panel1 };
@@ -248,7 +249,7 @@ public class PreviewForm : Form
         // Right: Render + Controls
         var rightPanel = new Panel { Dock = DockStyle.Fill };
         
-        _controlsPanel = new Panel { Dock = DockStyle.Bottom, Height = 60, BackColor = Color.LightGray };
+        _controlsPanel = new Panel { Dock = DockStyle.Bottom, Height = 60, Width = 880, BackColor = Color.LightGray };
         
         // Initialize OpenGL Control
         _renderArea = new PreviewGLControl { Dock = DockStyle.Fill, BackColor = Color.White };
@@ -329,7 +330,7 @@ public class PreviewForm : Form
         _numSpeed = new NumericUpDown { Minimum = 1, Maximum = 1000, Value = 10, Location = new Point(260, 12), Width = 60 };
         var lblSpeed = new Label { Text = "Speed:", Location = new Point(260, 35), AutoSize = true };
 
-        _timeline = new TrackBar { Location = new Point(330, 5), Width = 400, TickStyle = TickStyle.None };
+        _timeline = new TrackBar { Location = new Point(330, 5), Width = 400, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, TickStyle = TickStyle.None };
         _timeline.Scroll += (s, e) => 
         {
             _currentIndex = _timeline.Value;
@@ -347,10 +348,9 @@ public class PreviewForm : Form
         _controlsPanel.Controls.Add(_btnStop);
         _controlsPanel.Controls.Add(_numSpeed);
         _controlsPanel.Controls.Add(lblSpeed);
-        _controlsPanel.Controls.Add(lblSpeed);
         _controlsPanel.Controls.Add(_timeline);
         
-        var cbShowTravel = new CheckBox { Text = "Show Travel", Checked = true, Location = new Point(740, 10), AutoSize = true };
+        var cbShowTravel = new CheckBox { Text = "Show Travel", Checked = true, Location = new Point(740, 10), Anchor = AnchorStyles.Top | AnchorStyles.Right, AutoSize = true };
         cbShowTravel.CheckedChanged += (s, e) => 
         {
             _renderArea.ShowTravelMoves = cbShowTravel.Checked;
