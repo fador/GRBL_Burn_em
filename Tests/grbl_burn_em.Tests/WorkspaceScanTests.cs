@@ -274,11 +274,199 @@ public class WorkspaceScanTests
         Assert.Equal(255, frame.GetPixel(150, 150).A);
     }
 
+    [Theory]
+    [InlineData(-0.3f, 0f, 120f, 90f, 0f, false)]
+    [InlineData(-0.25f, 0.08f, 120f, 90f, 0f, false)]
+    [InlineData(0.3f, 0f, 120f, 90f, 0f, false)]
+    [InlineData(0.2f, 0.05f, 120f, 90f, 0f, false)]
+    [InlineData(0f, 0f, 120f, 90f, 0f, false)]
+    [InlineData(-0.25f, 0f, 140f, 100f, 2f, true)]
+    public void CalibrateLens_OverlappingCoplanarGrid_RemovesDistortion(
+        float k1, float k2, float fovW, float fovH, float noise, bool useJpeg)
+    {
+        var cam = VirtualCamera.Instance;
+        float origOx = cam.OffsetX, origOy = cam.OffsetY, origOz = cam.OffsetZ;
+        float origFovW = cam.FovWidth, origFovH = cam.FovHeight;
+        int origRx = cam.ResX, origRy = cam.ResY;
+        bool origDist = cam.SimulateDistortion;
+        float origK1 = cam.DistortionK1, origK2 = cam.DistortionK2;
+        bool origCross = cam.DrawCrosshair;
+        float origNoise = cam.NoiseLevel;
+        float origX = EmulatorLogic.Instance.X, origY = EmulatorLogic.Instance.Y;
+
+        try
+        {
+            cam.OffsetX = 50f; cam.OffsetY = 0f; cam.OffsetZ = 100f;
+            cam.FovWidth = fovW; cam.FovHeight = fovH;
+            cam.ResX = 1280; cam.ResY = 960;
+            cam.SimulateDistortion = true;
+            cam.DistortionK1 = k1;
+            cam.DistortionK2 = k2;
+            cam.NoiseLevel = noise;
+            cam.DrawCrosshair = false;
+
+            using var bed = CreateBed(50f, 50f);
+            var engine = new CameraCalibrationEngine(AppConfig());
+            var calibMats = new List<Mat>();
+            CameraIntrinsics? intrinsics;
+            try
+            {
+                // 5x5 overlapping grid centered over the 120mm board (center 110,110 -> head 60,110).
+                for (int r = 0; r < 5; r++)
+                {
+                    for (int c = 0; c < 5; c++)
+                    {
+                        EmulatorLogic.Instance.X = 60f + (c - 2) * 25f;
+                        EmulatorLogic.Instance.Y = 110f + (r - 2) * 25f;
+                        using var raw = cam.Capture(bed, BedScale);
+                        if (useJpeg)
+                        {
+                            using var ms = new MemoryStream();
+                            raw.Save(ms, ImageFormat.Jpeg);
+                            ms.Position = 0;
+                            using var jpeg = new Bitmap(ms);
+                            calibMats.Add(CameraCalibrationEngine.BitmapToMat(jpeg));
+                        }
+                        else
+                        {
+                            calibMats.Add(CameraCalibrationEngine.BitmapToMat(raw));
+                        }
+                    }
+                }
+
+                intrinsics = engine.CalibrateLens(calibMats);
+            }
+            finally
+            {
+                foreach (var m in calibMats) m.Dispose();
+            }
+
+            Assert.NotNull(intrinsics);
+            Assert.True(intrinsics!.IsValid);
+            Assert.True(CameraCalibrationEngine.IsDistortionMonotonic(
+                intrinsics.CalibratedImageWidth, intrinsics.CalibratedImageHeight,
+                intrinsics.CameraMatrix[0], intrinsics.CameraMatrix[4],
+                intrinsics.CameraMatrix[2], intrinsics.CameraMatrix[5],
+                intrinsics.DistCoeffs[0], intrinsics.DistCoeffs[1]));
+
+            foreach (var (dx, dy) in new[] { (0f, 0f), (25f, 15f) })
+            {
+                EmulatorLogic.Instance.X = 60f + dx;
+                EmulatorLogic.Instance.Y = 110f + dy;
+
+                cam.SimulateDistortion = false;
+                cam.NoiseLevel = 0f;
+                using var cleanBmp = cam.Capture(bed, BedScale);
+                using var cleanMat = CameraCalibrationEngine.BitmapToMat(cleanBmp);
+
+                cam.SimulateDistortion = true;
+                cam.NoiseLevel = noise;
+                using var distBmp = cam.Capture(bed, BedScale);
+                using var distMat = CameraCalibrationEngine.BitmapToMat(distBmp);
+                using var undMat = engine.UndistortImage(distMat, intrinsics);
+
+                using var detClean = engine.DetectBoard(cleanMat, minCorners: 4);
+                using var detDist = engine.DetectBoard(distMat, minCorners: 4);
+                using var detUnd = engine.DetectBoard(undMat, minCorners: 4);
+
+                Assert.True(detClean.Detected, $"clean board should detect at ({dx},{dy})");
+                Assert.True(detUnd.Detected, $"undistorted board should detect at ({dx},{dy})");
+
+                double undErr = MaxCornerError(detClean, detUnd, minMatched: 4);
+                Assert.True(undErr < 1.5,
+                    $"k=({k1},{k2}) FOV={fovW}x{fovH} offset=({dx},{dy}): undistorted error {undErr:F2}px >= 1.5px");
+
+                if (Math.Abs(k1) > 0.1f && detDist.Detected)
+                {
+                    double rawErr = MaxCornerError(detClean, detDist, minMatched: 4);
+                    Assert.True(rawErr > 2.0,
+                        $"expected significant raw distortion at ({dx},{dy}), got {rawErr:F2}px");
+                }
+            }
+        }
+        finally
+        {
+            cam.OffsetX = origOx; cam.OffsetY = origOy; cam.OffsetZ = origOz;
+            cam.FovWidth = origFovW; cam.FovHeight = origFovH;
+            cam.ResX = origRx; cam.ResY = origRy;
+            cam.SimulateDistortion = origDist;
+            cam.DistortionK1 = origK1; cam.DistortionK2 = origK2;
+            cam.DrawCrosshair = origCross;
+            cam.NoiseLevel = origNoise;
+            EmulatorLogic.Instance.X = origX;
+            EmulatorLogic.Instance.Y = origY;
+        }
+    }
+
+    [Fact]
+    public void TryCreateRectifiedOverlay_WithIntrinsics_UndistortsBeforeWarping()
+    {
+        var cam = VirtualCamera.Instance;
+        float origOx = cam.OffsetX, origOy = cam.OffsetY, origOz = cam.OffsetZ;
+        float origFovW = cam.FovWidth, origFovH = cam.FovHeight;
+        int origRx = cam.ResX, origRy = cam.ResY;
+        bool origDist = cam.SimulateDistortion;
+        float origK1 = cam.DistortionK1, origK2 = cam.DistortionK2;
+        bool origCross = cam.DrawCrosshair;
+        float origNoise = cam.NoiseLevel;
+        float origX = EmulatorLogic.Instance.X, origY = EmulatorLogic.Instance.Y;
+
+        try
+        {
+            using var bed = CreateBed(50f, 50f);
+            using var distorted = CaptureFrame(bed, distort: true, k1: -0.3f, k2: 0f);
+
+            var intrinsics = new CameraIntrinsics
+            {
+                CameraMatrix = new[] { 1280.0, 0, 640.0, 0, 1280.0, 480.0, 0, 0, 1.0 },
+                DistCoeffs = new[] { -0.3, 0, 0, 0, 0 },
+                CalibratedImageWidth = 1280,
+                CalibratedImageHeight = 960
+            };
+
+            var engine = new CameraCalibrationEngine(AppConfig());
+            using var distMat = CameraCalibrationEngine.BitmapToMat(distorted);
+            var reg = engine.ComputeWorkAreaHomographyWithPose(distMat, intrinsics, 50f, 50f, 0f);
+            Assert.NotNull(reg);
+            Assert.NotNull(reg!.Value.homography);
+
+            bool ok = CameraOverlayMapper.TryCreateRectifiedOverlay(
+                distorted, reg.Value.homography!, out var rectified, out var worldTl, out var worldSize, intrinsics);
+            try
+            {
+                Assert.True(ok);
+                Assert.NotNull(rectified);
+                Assert.True(worldSize.Width > 100f && worldSize.Height > 70f);
+                Assert.InRange(worldTl.X, 40f, 60f);
+                Assert.InRange(worldTl.Y, 145f, 165f);
+            }
+            finally
+            {
+                rectified?.Dispose();
+            }
+        }
+        finally
+        {
+            cam.OffsetX = origOx; cam.OffsetY = origOy; cam.OffsetZ = origOz;
+            cam.FovWidth = origFovW; cam.FovHeight = origFovH;
+            cam.ResX = origRx; cam.ResY = origRy;
+            cam.SimulateDistortion = origDist;
+            cam.DistortionK1 = origK1; cam.DistortionK2 = origK2;
+            cam.DrawCrosshair = origCross;
+            cam.NoiseLevel = origNoise;
+            EmulatorLogic.Instance.X = origX;
+            EmulatorLogic.Instance.Y = origY;
+        }
+    }
+
     // ================================================================
     // Helpers
     // ================================================================
 
-    private static double MaxCornerError(CameraCalibrationEngine.DetectionResult a, CameraCalibrationEngine.DetectionResult b)
+    private static double MaxCornerError(
+        CameraCalibrationEngine.DetectionResult a,
+        CameraCalibrationEngine.DetectionResult b,
+        int minMatched = 6)
     {
         var aIds = a.CharucoIds!.ToArray();
         var aCorners = a.CharucoCorners!.ToArray();
@@ -301,7 +489,7 @@ public class WorkspaceScanTests
                 matched++;
             }
         }
-        Assert.True(matched >= 6, $"only {matched} corners matched between detections");
+        Assert.True(matched >= minMatched, $"only {matched} corners matched between detections");
         return maxErr;
     }
 }

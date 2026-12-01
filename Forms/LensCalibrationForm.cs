@@ -28,6 +28,7 @@ public partial class LensCalibrationForm : Form
     private Button _btnCalibrate = null!;
     private Button _btnSave = null!;
     private Button _btnCancelScan = null!;
+    private CheckBox _chkPreviewUndistorted = null!;
 
     private NumericUpDown _nudGridRows = null!;
     private NumericUpDown _nudGridCols = null!;
@@ -99,7 +100,7 @@ public partial class LensCalibrationForm : Form
         gridLayout.Controls.Add(_nudGridCols, 1, 1);
 
         gridLayout.Controls.Add(new Label { Text = "Step (mm):" }, 0, 2);
-        _nudStepSize = new NumericUpDown { Minimum = 5, Maximum = 200, Value = 60, Width = 60 };
+        _nudStepSize = new NumericUpDown { Minimum = 5, Maximum = 200, Value = 25, Width = 60 };
         gridLayout.Controls.Add(_nudStepSize, 1, 2);
 
         float defaultSpeed = Math.Clamp(AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed, 100f, 20000f);
@@ -132,13 +133,28 @@ public partial class LensCalibrationForm : Form
         _btnSave.Click += (s, e) => SaveCalibration();
         _btnCancelScan = new Button { Text = "Stop", Width = 60, Height = 30, Enabled = false };
         _btnCancelScan.Click += (s, e) => { _captureCancelled = true; _captureCts?.Cancel(); };
+        var btnClear = new Button { Text = "Clear", Width = 60, Height = 30 };
+        btnClear.Click += (s, e) =>
+        {
+            foreach (var f in _capturedFrames) f.Dispose();
+            _capturedFrames.Clear();
+            _result = null;
+            _calibrated = false;
+            _btnCalibrate.Enabled = false;
+            _btnSave.Enabled = false;
+            _lblCount.Text = "0 views captured (need 6+)";
+            _lblResults.Text = "";
+        };
         var btnClose = new Button { Text = "Close", Width = 60, Height = 30, DialogResult = DialogResult.Cancel };
         btnClose.Click += (s, e) => { _captureCancelled = true; _captureCts?.Cancel(); Close(); };
+        _chkPreviewUndistorted = new CheckBox { Text = "Preview Undistorted", AutoSize = true, Margin = new Padding(3, 6, 3, 3) };
         pnlBtns.Controls.Add(_btnCalibrate);
         pnlBtns.Controls.Add(btnSingleCal);
         pnlBtns.Controls.Add(_btnSave);
         pnlBtns.Controls.Add(_btnCancelScan);
+        pnlBtns.Controls.Add(btnClear);
         pnlBtns.Controls.Add(btnClose);
+        pnlBtns.Controls.Add(_chkPreviewUndistorted);
         sidePanel.Controls.Add(pnlBtns, 0, 5);
         CancelButton = btnClose;
 
@@ -203,7 +219,7 @@ public partial class LensCalibrationForm : Form
             if (store.BoardConfig == null) return;
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            using var detection = engine.DetectBoard(mat);
+            using var detection = engine.DetectBoard(mat, minCorners: 4);
 
             if (_picPreview.IsDisposed) return;
 
@@ -214,7 +230,18 @@ public partial class LensCalibrationForm : Form
             using var display = mat.Clone();
             engine.DrawDetectedBoard(display, detection);
 
-            var displayBmp = MatToBitmap(display);
+            Bitmap displayBmp;
+            var activeIntrinsics = _result ?? (store.HasIntrinsics ? store.Intrinsics : null);
+            if (_chkPreviewUndistorted.Checked && activeIntrinsics != null && activeIntrinsics.IsValid)
+            {
+                var scaled = ScaleIntrinsics(activeIntrinsics, display.Width, display.Height);
+                using var und = engine.UndistortImage(display, scaled);
+                displayBmp = MatToBitmap(und);
+            }
+            else
+            {
+                displayBmp = MatToBitmap(display);
+            }
             this.BeginInvoke(new Action(() =>
             {
                 if (!_picPreview.IsDisposed)
@@ -224,11 +251,11 @@ public partial class LensCalibrationForm : Form
                     old?.Dispose();
 
                     if (isDetected)
-                        _lblStatus.Text = $"Board DETECTED: {cornerCount} corners, {markerCount} markers (need 6+)";
-                    else if (markerCount >= 6)
-                        _lblStatus.Text = $"{markerCount} markers found but only {cornerCount} ChArUco corners (need 6+). Check board config.";
+                        _lblStatus.Text = $"Board DETECTED: {cornerCount} corners, {markerCount} markers (need 4+)";
+                    else if (markerCount >= 2)
+                        _lblStatus.Text = $"{markerCount} markers found but only {cornerCount} ChArUco corners (need 4+). Check board config.";
                     else if (markerCount > 0)
-                        _lblStatus.Text = $"{markerCount} markers found (need 6+) - move board into view";
+                        _lblStatus.Text = $"{markerCount} markers found (need 2+) - move board into view";
                     else
                         _lblStatus.Text = "Board not detected";
                 }
@@ -260,7 +287,7 @@ public partial class LensCalibrationForm : Form
             if (store.BoardConfig == null) { rawCopy.Dispose(); return; }
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            using var detection = engine.DetectBoard(rawCopy);
+            using var detection = engine.DetectBoard(rawCopy, minCorners: 4);
 
             if (!detection.Detected)
             {
@@ -296,7 +323,7 @@ public partial class LensCalibrationForm : Form
             if (store.BoardConfig == null) { rawCopy.Dispose(); return false; }
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            using var detection = engine.DetectBoard(rawCopy);
+            using var detection = engine.DetectBoard(rawCopy, minCorners: 4);
 
             if (detection.Detected)
             {
@@ -468,7 +495,7 @@ public partial class LensCalibrationForm : Form
             }
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            using var detection = engine.DetectBoard(rawCopy);
+            using var detection = engine.DetectBoard(rawCopy, minCorners: 4);
             if (!detection.Detected)
             {
                 MessageBox.Show(this, "ChArUco board not detected in the current view.", "Warning");
@@ -540,6 +567,7 @@ public partial class LensCalibrationForm : Form
             _result = result;
             _calibrated = true;
             _btnSave.Enabled = true;
+            _chkPreviewUndistorted.Checked = true;
 
             _lblResults.Text = $"Single-view calibrated!\nRMSE: {result.ReprojectionError:F4} px\n" +
                 $"fx=fy={result.CameraMatrix[0]:F1}\n" +
@@ -572,6 +600,7 @@ public partial class LensCalibrationForm : Form
             _result = result;
             _calibrated = true;
             _btnSave.Enabled = true;
+            _chkPreviewUndistorted.Checked = true;
 
             _lblResults.Text = $"Calibrated! {result.UsedViewCount} views\nRMSE: {result.ReprojectionError:F4} px\n" +
                 $"fx={result.CameraMatrix[0]:F1} fy={result.CameraMatrix[4]:F1}\n" +

@@ -23,7 +23,7 @@ public class CameraCalibrationEngine
         BoardConfig = config;
     }
 
-    public DetectionResult DetectBoard(Mat image)
+    public DetectionResult DetectBoard(Mat image, int minCorners = 6)
     {
         var result = new DetectionResult();
         if (image.IsEmpty) return result;
@@ -32,7 +32,7 @@ public class CameraCalibrationEngine
         using var dict = BoardConfig.GetDictionary();
         var param = DetectorParameters.GetDefault();
 
-        var grey = new Mat();
+        using var grey = new Mat();
         if (image.NumberOfChannels > 1)
             CvInvoke.CvtColor(image, grey, ColorConversion.Bgr2Gray);
         else
@@ -43,18 +43,17 @@ public class CameraCalibrationEngine
         using var rejected = new VectorOfVectorOfPointF();
 
         ArucoInvoke.DetectMarkers(grey, dict, corners, ids, param, rejected);
-        grey.Dispose();
 
-        if (ids.Size < 6)
+        if (ids.Size < 2)
             return result;
 
         using var charucoCorners = new VectorOfPointF();
         using var charucoIds = new VectorOfInt();
 
-        ArucoInvoke.InterpolateCornersCharuco(corners, ids, image, board, charucoCorners, charucoIds);
+        ArucoInvoke.InterpolateCornersCharuco(corners, ids, grey, board, charucoCorners, charucoIds);
 
-        result.Detected = charucoIds.Size >= 6;
-        if (result.Detected)
+        result.Detected = charucoIds.Size >= minCorners;
+        if (charucoIds.Size > 0 || ids.Size > 0)
         {
             result.CharucoCorners = new VectorOfPointF(charucoCorners.ToArray());
             result.CharucoIds = new VectorOfInt(charucoIds.ToArray());
@@ -149,6 +148,54 @@ public class CameraCalibrationEngine
         };
     }
 
+    /// <summary>
+    /// Verifies that the radial distortion curve r_d = r * (1 + k1*r^2 + k2*r^4 + k3*r^6)
+    /// stays strictly positive and monotonically increasing across the full image frame
+    /// so cv::undistort will not fold the image inside-out near corners.
+    /// </summary>
+    public static bool IsDistortionMonotonic(
+        int imgW, int imgH, double fx, double fy, double cx, double cy,
+        double k1, double k2, double k3 = 0)
+    {
+        if (imgW <= 0 || imgH <= 0 || fx <= 0 || fy <= 0) return false;
+
+        double maxR2 = 0;
+        double[] xs = { 0, imgW };
+        double[] ys = { 0, imgH };
+        foreach (double px in xs)
+            foreach (double py in ys)
+            {
+                double xn = (px - cx) / fx;
+                double yn = (py - cy) / fy;
+                double r2 = xn * xn + yn * yn;
+                if (r2 > maxR2) maxR2 = r2;
+            }
+
+        double rMax = Math.Sqrt(maxR2);
+        const int steps = 64;
+        for (int i = 0; i <= steps; i++)
+        {
+            double r = rMax * i / steps;
+            double r2 = r * r;
+            double r4 = r2 * r2;
+            double r6 = r4 * r2;
+            double radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
+            double deriv = 1.0 + 3.0 * k1 * r2 + 5.0 * k2 * r4 + 7.0 * k3 * r6;
+            if (radial <= 0.1 || deriv <= 0.1)
+                return false;
+        }
+        return true;
+    }
+
+    private sealed class DetectedView
+    {
+        public PointF[] ImgPts = Array.Empty<PointF>();
+        public PointF[] BoardPts = Array.Empty<PointF>();
+        public int[] Ids = Array.Empty<int>();
+        public int Width;
+        public int Height;
+    }
+
     public CameraIntrinsics? CalibrateLens(List<Mat> images)
     {
         if (images == null || images.Count < 6) return null;
@@ -157,12 +204,10 @@ public class CameraCalibrationEngine
         using var dict = BoardConfig.GetDictionary();
         var param = DetectorParameters.GetDefault();
 
-        using var allCharucoCorners = new VectorOfVectorOfPointF();
-        using var allCharucoIds = new VectorOfVectorOfInt();
-        int validCount = 0;
-
+        var views = new List<DetectedView>();
         foreach (var image in images)
         {
+            if (image.IsEmpty) continue;
             using var grey = new Mat();
             if (image.NumberOfChannels > 1)
                 CvInvoke.CvtColor(image, grey, ColorConversion.Bgr2Gray);
@@ -174,56 +219,591 @@ public class CameraCalibrationEngine
             using var rejected = new VectorOfVectorOfPointF();
             ArucoInvoke.DetectMarkers(grey, dict, corners, ids, param, rejected);
 
-            if (ids.Size < 6) continue;
+            if (ids.Size < 2) continue;
 
             using var charucoCorners = new VectorOfPointF();
             using var charucoIds = new VectorOfInt();
             ArucoInvoke.InterpolateCornersCharuco(corners, ids, grey, board, charucoCorners, charucoIds);
 
-            if (charucoIds.Size < 6) continue;
+            if (charucoIds.Size < 4) continue;
 
-            allCharucoCorners.Push(charucoCorners);
-            allCharucoIds.Push(charucoIds);
+            var idArr = charucoIds.ToArray();
+            views.Add(new DetectedView
+            {
+                ImgPts = charucoCorners.ToArray(),
+                BoardPts = GetBoardPoints(idArr),
+                Ids = idArr,
+                Width = image.Width,
+                Height = image.Height
+            });
+        }
+
+        if (views.Count < 6) return null;
+
+        if (AreViewsCoplanar(views))
+        {
+            var coplanar = CalibrateLensCoplanar(views, views[0].Width, views[0].Height);
+            if (coplanar != null) return coplanar;
+        }
+
+        return CalibrateLens3D(views, board, images[0].Width, images[0].Height);
+    }
+
+    private bool AreViewsCoplanar(List<DetectedView> views)
+    {
+        int w0 = views[0].Width;
+        int h0 = views[0].Height;
+        foreach (var v in views)
+            if (v.Width != w0 || v.Height != h0) return false;
+
+        int cornersPerRow = BoardConfig.SquaresX - 1;
+        if (cornersPerRow < 2) return false;
+
+        var viewAngles = new List<double>();
+        var viewScales = new List<double>();
+        double maxTrapRatio = 1.0;
+
+        foreach (var v in views)
+        {
+            var idToIdx = new Dictionary<int, int>(v.Ids.Length);
+            for (int i = 0; i < v.Ids.Length; i++)
+                idToIdx[v.Ids[i]] = i;
+
+            double sumCos = 0, sumSin = 0;
+            double sumScale = 0;
+            int pairCount = 0;
+
+            for (int i = 0; i < v.Ids.Length; i++)
+            {
+                int id = v.Ids[i];
+                int row = id / cornersPerRow;
+                int col = id % cornersPerRow;
+
+                if (col + 1 < cornersPerRow && idToIdx.TryGetValue(id + 1, out int rightIdx))
+                {
+                    double dx = v.ImgPts[rightIdx].X - v.ImgPts[i].X;
+                    double dy = v.ImgPts[rightIdx].Y - v.ImgPts[i].Y;
+                    double dImg = Math.Sqrt(dx * dx + dy * dy);
+                    double dBoard = v.BoardPts[rightIdx].X - v.BoardPts[i].X;
+                    if (dImg > 1e-3 && dBoard > 1e-3)
+                    {
+                        sumCos += dx / dImg;
+                        sumSin += dy / dImg;
+                        sumScale += dImg / dBoard;
+                        pairCount++;
+                    }
+                }
+
+                if (idToIdx.TryGetValue(id + cornersPerRow, out int downIdx))
+                {
+                    double dx = v.ImgPts[downIdx].X - v.ImgPts[i].X;
+                    double dy = v.ImgPts[downIdx].Y - v.ImgPts[i].Y;
+                    double dImg = Math.Sqrt(dx * dx + dy * dy);
+                    double dBoard = v.BoardPts[downIdx].Y - v.BoardPts[i].Y;
+                    if (dImg > 1e-3 && dBoard > 1e-3)
+                    {
+                        // +Y board axis is rotated +90 deg from +X in image coords.
+                        sumCos += dy / dImg;
+                        sumSin += -dx / dImg;
+                        sumScale += dImg / dBoard;
+                        pairCount++;
+                    }
+                }
+
+                // Check 2x2 quad foreshortening (trapezoid ratio) if all 4 corners exist.
+                if (col + 1 < cornersPerRow &&
+                    idToIdx.TryGetValue(id + 1, out int tr) &&
+                    idToIdx.TryGetValue(id + cornersPerRow, out int bl) &&
+                    idToIdx.TryGetValue(id + cornersPerRow + 1, out int br))
+                {
+                    double topLen = Dist2D(v.ImgPts[i], v.ImgPts[tr]);
+                    double botLen = Dist2D(v.ImgPts[bl], v.ImgPts[br]);
+                    double leftLen = Dist2D(v.ImgPts[i], v.ImgPts[bl]);
+                    double rightLen = Dist2D(v.ImgPts[tr], v.ImgPts[br]);
+                    if (topLen > 1 && botLen > 1)
+                        maxTrapRatio = Math.Max(maxTrapRatio, Math.Max(topLen, botLen) / Math.Min(topLen, botLen));
+                    if (leftLen > 1 && rightLen > 1)
+                        maxTrapRatio = Math.Max(maxTrapRatio, Math.Max(leftLen, rightLen) / Math.Min(leftLen, rightLen));
+                }
+            }
+
+            if (pairCount == 0) return false;
+            viewAngles.Add(Math.Atan2(sumSin, sumCos));
+            viewScales.Add(sumScale / pairCount);
+        }
+
+        // Angular spread around the circular mean.
+        double mCos = 0, mSin = 0;
+        foreach (double a in viewAngles) { mCos += Math.Cos(a); mSin += Math.Sin(a); }
+        double meanAngle = Math.Atan2(mSin, mCos);
+        double maxAngDiff = 0;
+        foreach (double a in viewAngles)
+        {
+            double diff = Math.Abs(Math.Atan2(Math.Sin(a - meanAngle), Math.Cos(a - meanAngle)));
+            if (diff > maxAngDiff) maxAngDiff = diff;
+        }
+
+        double minScale = viewScales.Min();
+        double maxScale = viewScales.Max();
+        double scaleRatio = minScale > 1e-6 ? maxScale / minScale : double.MaxValue;
+
+        return maxAngDiff < (10.0 * Math.PI / 180.0)
+            && scaleRatio < 1.4
+            && maxTrapRatio < 1.15;
+    }
+
+    private static double Dist2D(PointF a, PointF b)
+    {
+        double dx = a.X - b.X, dy = a.Y - b.Y;
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    private static CameraIntrinsics? CalibrateLensCoplanar(List<DetectedView> views, int imgW, int imgH)
+    {
+        int nViews = views.Count;
+        double fBase = Math.Max(imgW, imgH);
+
+        // Estimate initial linear scale and orientation from observed board/image pairs.
+        double sumS = 0;
+        int cntS = 0;
+        double cSum = 0, sSum = 0;
+        foreach (var v in views)
+        {
+            for (int i = 0; i < v.BoardPts.Length; i++)
+            {
+                for (int j = i + 1; j < v.BoardPts.Length; j++)
+                {
+                    double dbx = v.BoardPts[j].X - v.BoardPts[i].X;
+                    double dby = v.BoardPts[j].Y - v.BoardPts[i].Y;
+                    double dix = v.ImgPts[j].X - v.ImgPts[i].X;
+                    double diy = v.ImgPts[j].Y - v.ImgPts[i].Y;
+                    double bn = Math.Sqrt(dbx * dbx + dby * dby);
+                    double in_ = Math.Sqrt(dix * dix + diy * diy);
+                    if (bn > 1e-3 && in_ > 1e-3)
+                    {
+                        sumS += in_ / bn;
+                        cntS++;
+                        cSum += (dbx * dix + dby * diy) / (bn * in_);
+                        sSum += (dbx * diy - dby * dix) / (bn * in_);
+                    }
+                }
+            }
+        }
+
+        double s0 = cntS > 0 ? sumS / cntS : 10.0;
+        double mag = Math.Sqrt(cSum * cSum + sSum * sSum);
+        double cosT = mag > 1e-6 ? cSum / mag : 1.0;
+        double sinT = mag > 1e-6 ? sSum / mag : 0.0;
+
+        double[] p1 = new double[7 + 2 * nViews];
+        p1[0] = s0 * cosT; p1[1] = -s0 * sinT;
+        p1[2] = s0 * sinT; p1[3] = s0 * cosT;
+        p1[4] = imgW / 2.0;
+        p1[5] = imgH / 2.0;
+        p1[6] = 0.0;
+
+        for (int v = 0; v < nViews; v++)
+        {
+            var dv = views[v];
+            double mx = 0, my = 0;
+            for (int i = 0; i < dv.BoardPts.Length; i++)
+            {
+                mx += dv.ImgPts[i].X - (p1[0] * dv.BoardPts[i].X + p1[1] * dv.BoardPts[i].Y);
+                my += dv.ImgPts[i].Y - (p1[2] * dv.BoardPts[i].X + p1[3] * dv.BoardPts[i].Y);
+            }
+            p1[7 + 2 * v] = mx / dv.BoardPts.Length;
+            p1[7 + 2 * v + 1] = my / dv.BoardPts.Length;
+        }
+
+        var sol1 = SolveCoplanarLM(views, imgW, imgH, fBase, p1, fitK2: false);
+        if (sol1 == null) return null;
+
+        var (bestParams, rmse1, fx1, fy1, maxR2) = sol1.Value;
+        double cxBest = bestParams[4], cyBest = bestParams[5];
+        double k1Best = bestParams[6], k2Best = 0.0;
+        double rmseBest = rmse1;
+
+        // Only fit k2 when corners reach meaningful normalized radius and k2 genuinely improves fit.
+        if (maxR2 >= 0.16)
+        {
+            double[] p2 = new double[8 + 2 * nViews];
+            Array.Copy(bestParams, 0, p2, 0, 7);
+            p2[7] = 0.0;
+            Array.Copy(bestParams, 7, p2, 8, 2 * nViews);
+
+            var sol2 = SolveCoplanarLM(views, imgW, imgH, fBase, p2, fitK2: true);
+            if (sol2 != null)
+            {
+                var (prm2, rmse2, fx2, fy2, _) = sol2.Value;
+                if (rmse2 < rmse1 * 0.90 &&
+                    (rmse1 - rmse2) > 0.05 &&
+                    Math.Abs(prm2[7]) <= 2.0 &&
+                    IsDistortionMonotonic(imgW, imgH, fx2, fy2, prm2[4], prm2[5], prm2[6], prm2[7]))
+                {
+                    fx1 = fx2;
+                    fy1 = fy2;
+                    cxBest = prm2[4];
+                    cyBest = prm2[5];
+                    k1Best = prm2[6];
+                    k2Best = prm2[7];
+                    rmseBest = rmse2;
+                }
+            }
+        }
+
+        if (!IsDistortionMonotonic(imgW, imgH, fx1, fy1, cxBest, cyBest, k1Best, k2Best))
+            return null;
+
+        return new CameraIntrinsics
+        {
+            CameraMatrix = new[] { fx1, 0, cxBest, 0, fy1, cyBest, 0, 0, 1 },
+            DistCoeffs = new[] { k1Best, k2Best, 0, 0, 0 },
+            ReprojectionError = rmseBest,
+            UsedViewCount = nViews,
+            CalibratedImageWidth = imgW,
+            CalibratedImageHeight = imgH
+        };
+    }
+
+    private static (double[] Params, double Rmse, double Fx, double Fy, double MaxR2)? SolveCoplanarLM(
+        List<DetectedView> views, int imgW, int imgH, double fBase, double[] initParams, bool fitK2)
+    {
+        int nGlobal = fitK2 ? 8 : 7;
+        int nViews = views.Count;
+        int nParams = nGlobal + 2 * nViews;
+        double[] p = (double[])initParams.Clone();
+
+        const double ppRegWeight = 1e-4;
+        double halfW = imgW / 2.0, halfH = imgH / 2.0;
+
+        static void GetFxFy(double[] prm, double fB, out double fx, out double fy)
+        {
+            double sx = Math.Sqrt(prm[0] * prm[0] + prm[1] * prm[1]);
+            double sy = Math.Sqrt(prm[2] * prm[2] + prm[3] * prm[3]);
+            fx = fB;
+            fy = sx > 1e-6 ? fB * (sy / sx) : fB;
+        }
+
+        (double totalCost, double pixelCost, int nPts, double maxR2) EvalCost(double[] prm)
+        {
+            GetFxFy(prm, fBase, out double fx, out double fy);
+            double cx = prm[4], cy = prm[5], k1 = prm[6], k2 = fitK2 ? prm[7] : 0.0;
+            double pixCost = 0;
+            int pts = 0;
+            double mR2 = 0;
+            for (int v = 0; v < nViews; v++)
+            {
+                var dv = views[v];
+                double tx = prm[nGlobal + 2 * v], ty = prm[nGlobal + 2 * v + 1];
+                for (int i = 0; i < dv.BoardPts.Length; i++)
+                {
+                    double uu = prm[0] * dv.BoardPts[i].X + prm[1] * dv.BoardPts[i].Y + tx;
+                    double vu = prm[2] * dv.BoardPts[i].X + prm[3] * dv.BoardPts[i].Y + ty;
+                    double xn = (uu - cx) / fx;
+                    double yn = (vu - cy) / fy;
+                    double r2 = xn * xn + yn * yn;
+                    if (r2 > mR2) mR2 = r2;
+                    double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
+                    double ex = cx + fx * xn * rad - dv.ImgPts[i].X;
+                    double ey = cy + fy * yn * rad - dv.ImgPts[i].Y;
+                    pixCost += ex * ex + ey * ey;
+                    pts++;
+                }
+            }
+            double reg = ppRegWeight * ((cx - halfW) * (cx - halfW) + (cy - halfH) * (cy - halfH));
+            return (pixCost + reg, pixCost, pts, mR2);
+        }
+
+        double lambda = 1e-3;
+        var eval0 = EvalCost(p);
+        double curCost = eval0.totalCost;
+        double[] JtJ = new double[nParams * nParams];
+        double[] Jtr = new double[nParams];
+        double[] dp = new double[nParams];
+        double[] pTry = new double[nParams];
+        double[] pPlus = new double[nParams];
+        double[] pMinus = new double[nParams];
+        double[] jx = new double[nGlobal + 2];
+        double[] jy = new double[nGlobal + 2];
+        int[] idx = new int[nGlobal + 2];
+        for (int g = 0; g < nGlobal; g++) idx[g] = g;
+
+        for (int iter = 0; iter < 50; iter++)
+        {
+            Array.Clear(JtJ, 0, JtJ.Length);
+            Array.Clear(Jtr, 0, Jtr.Length);
+
+            GetFxFy(p, fBase, out double fx, out double fy);
+            double cx = p[4], cy = p[5], k1 = p[6], k2 = fitK2 ? p[7] : 0.0;
+
+            // Precompute fx/fy for central-difference global derivatives so dfy/da is exact.
+            double[] gDelta = new double[nGlobal];
+            double[] fxPlus = new double[nGlobal], fyPlus = new double[nGlobal];
+            double[] fxMinus = new double[nGlobal], fyMinus = new double[nGlobal];
+            for (int g = 0; g < nGlobal; g++)
+            {
+                gDelta[g] = (g == 4 || g == 5) ? 1e-3 : 1e-6;
+                Array.Copy(p, pPlus, nGlobal);
+                Array.Copy(p, pMinus, nGlobal);
+                pPlus[g] += gDelta[g];
+                pMinus[g] -= gDelta[g];
+                GetFxFy(pPlus, fBase, out fxPlus[g], out fyPlus[g]);
+                GetFxFy(pMinus, fBase, out fxMinus[g], out fyMinus[g]);
+            }
+
+            for (int v = 0; v < nViews; v++)
+            {
+                var dv = views[v];
+                int tvIdx = nGlobal + 2 * v;
+                idx[nGlobal] = tvIdx;
+                idx[nGlobal + 1] = tvIdx + 1;
+                double tx = p[tvIdx], ty = p[tvIdx + 1];
+
+                for (int i = 0; i < dv.BoardPts.Length; i++)
+                {
+                    double bx = dv.BoardPts[i].X, by = dv.BoardPts[i].Y;
+                    double uu = p[0] * bx + p[1] * by + tx;
+                    double vu = p[2] * bx + p[3] * by + ty;
+                    double xn = (uu - cx) / fx;
+                    double yn = (vu - cy) / fy;
+                    double r2 = xn * xn + yn * yn;
+                    double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
+                    double drad_dr2 = k1 + 2.0 * k2 * r2;
+                    double ex = cx + fx * xn * rad - dv.ImgPts[i].X;
+                    double ey = cy + fy * yn * rad - dv.ImgPts[i].Y;
+
+                    for (int g = 0; g < nGlobal; g++)
+                    {
+                        double d = gDelta[g];
+                        double a0 = g == 0 ? p[0] + d : p[0];
+                        double a1 = g == 1 ? p[1] + d : p[1];
+                        double a2 = g == 2 ? p[2] + d : p[2];
+                        double a3 = g == 3 ? p[3] + d : p[3];
+                        double cxp = g == 4 ? cx + d : cx;
+                        double cyp = g == 5 ? cy + d : cy;
+                        double k1p = g == 6 ? k1 + d : k1;
+                        double k2p = g == 7 ? k2 + d : k2;
+                        double uup = a0 * bx + a1 * by + tx;
+                        double vup = a2 * bx + a3 * by + ty;
+                        double xnp = (uup - cxp) / fxPlus[g];
+                        double ynp = (vup - cyp) / fyPlus[g];
+                        double r2p = xnp * xnp + ynp * ynp;
+                        double radp = 1.0 + k1p * r2p + k2p * r2p * r2p;
+                        double udp = cxp + fxPlus[g] * xnp * radp;
+                        double vdp = cyp + fyPlus[g] * ynp * radp;
+
+                        double b0 = g == 0 ? p[0] - d : p[0];
+                        double b1 = g == 1 ? p[1] - d : p[1];
+                        double b2 = g == 2 ? p[2] - d : p[2];
+                        double b3 = g == 3 ? p[3] - d : p[3];
+                        double cxm = g == 4 ? cx - d : cx;
+                        double cym = g == 5 ? cy - d : cy;
+                        double k1m = g == 6 ? k1 - d : k1;
+                        double k2m = g == 7 ? k2 - d : k2;
+                        double uum = b0 * bx + b1 * by + tx;
+                        double vum = b2 * bx + b3 * by + ty;
+                        double xnm = (uum - cxm) / fxMinus[g];
+                        double ynm = (vum - cym) / fyMinus[g];
+                        double r2m = xnm * xnm + ynm * ynm;
+                        double radm = 1.0 + k1m * r2m + k2m * r2m * r2m;
+                        double udm = cxm + fxMinus[g] * xnm * radm;
+                        double vdm = cym + fyMinus[g] * ynm * radm;
+
+                        jx[g] = (udp - udm) / (2.0 * d);
+                        jy[g] = (vdp - vdm) / (2.0 * d);
+                    }
+
+                    jx[nGlobal] = rad + 2.0 * xn * xn * drad_dr2;
+                    jx[nGlobal + 1] = 2.0 * (fx / fy) * xn * yn * drad_dr2;
+                    jy[nGlobal] = 2.0 * (fy / fx) * xn * yn * drad_dr2;
+                    jy[nGlobal + 1] = rad + 2.0 * yn * yn * drad_dr2;
+
+                    int m = nGlobal + 2;
+                    for (int a = 0; a < m; a++)
+                    {
+                        int ia = idx[a];
+                        Jtr[ia] += jx[a] * ex + jy[a] * ey;
+                        for (int b = a; b < m; b++)
+                        {
+                            int ib = idx[b];
+                            double val = jx[a] * jx[b] + jy[a] * jy[b];
+                            JtJ[ia * nParams + ib] += val;
+                            if (a != b) JtJ[ib * nParams + ia] += val;
+                        }
+                    }
+                }
+            }
+
+            JtJ[4 * nParams + 4] += ppRegWeight;
+            Jtr[4] += ppRegWeight * (cx - halfW);
+            JtJ[5 * nParams + 5] += ppRegWeight;
+            Jtr[5] += ppRegWeight * (cy - halfH);
+
+            double[,] A = new double[nParams, nParams];
+            double[] rhs = new double[nParams];
+            for (int r = 0; r < nParams; r++)
+            {
+                rhs[r] = -Jtr[r];
+                for (int c = 0; c < nParams; c++)
+                    A[r, c] = JtJ[r * nParams + c];
+                A[r, r] += lambda * Math.Max(A[r, r], 1.0);
+            }
+
+            if (!SolveLinearSystem(A, rhs, dp))
+            {
+                lambda *= 10.0;
+                continue;
+            }
+
+            for (int k = 0; k < nParams; k++) pTry[k] = p[k] + dp[k];
+            var evalTry = EvalCost(pTry);
+            if (evalTry.totalCost < curCost)
+            {
+                Array.Copy(pTry, p, nParams);
+                double rel = (curCost - evalTry.totalCost) / Math.Max(curCost, 1e-12);
+                curCost = evalTry.totalCost;
+                lambda = Math.Max(lambda * 0.3, 1e-9);
+                if (rel < 1e-9) break;
+            }
+            else
+            {
+                lambda *= 5.0;
+                if (lambda > 1e12) break;
+            }
+        }
+
+        var finalEval = EvalCost(p);
+        GetFxFy(p, fBase, out double fxF, out double fyF);
+        double rmse = Math.Sqrt(finalEval.pixelCost / Math.Max(1, finalEval.nPts));
+        if (double.IsNaN(rmse) || double.IsInfinity(rmse)) return null;
+        return (p, rmse, fxF, fyF, finalEval.maxR2);
+    }
+
+    private static bool SolveLinearSystem(double[,] A, double[] b, double[] x)
+    {
+        int n = b.Length;
+        double[,] M = (double[,])A.Clone();
+        double[] r = (double[])b.Clone();
+        for (int i = 0; i < n; i++)
+        {
+            int piv = i;
+            double maxV = Math.Abs(M[i, i]);
+            for (int j = i + 1; j < n; j++)
+            {
+                if (Math.Abs(M[j, i]) > maxV)
+                {
+                    maxV = Math.Abs(M[j, i]);
+                    piv = j;
+                }
+            }
+            if (maxV < 1e-15) return false;
+            if (piv != i)
+            {
+                for (int k = i; k < n; k++)
+                {
+                    double t = M[i, k];
+                    M[i, k] = M[piv, k];
+                    M[piv, k] = t;
+                }
+                double tr = r[i];
+                r[i] = r[piv];
+                r[piv] = tr;
+            }
+            double diag = M[i, i];
+            for (int j = i + 1; j < n; j++)
+            {
+                double f = M[j, i] / diag;
+                for (int k = i + 1; k < n; k++)
+                    M[j, k] -= f * M[i, k];
+                r[j] -= f * r[i];
+            }
+        }
+        for (int i = n - 1; i >= 0; i--)
+        {
+            double s = r[i];
+            for (int k = i + 1; k < n; k++)
+                s -= M[i, k] * x[k];
+            x[i] = s / M[i, i];
+        }
+        return true;
+    }
+
+    private static CameraIntrinsics? CalibrateLens3D(
+        List<DetectedView> views, CharucoBoard board, int imgW, int imgH)
+    {
+        using var allCharucoCorners = new VectorOfVectorOfPointF();
+        using var allCharucoIds = new VectorOfVectorOfInt();
+        int validCount = 0;
+
+        foreach (var v in views)
+        {
+            if (v.Ids.Length < 6) continue;
+            using var cc = new VectorOfPointF(v.ImgPts);
+            using var ci = new VectorOfInt(v.Ids);
+            allCharucoCorners.Push(cc);
+            allCharucoIds.Push(ci);
             validCount++;
         }
 
         if (validCount < 6) return null;
 
-        int imgW = images[0].Width;
-        int imgH = images[0].Height;
         var imgSize = new System.Drawing.Size(imgW, imgH);
-
         double fInit = Math.Max(imgW, imgH);
-        using var cameraMatrix = MatFromArray(new double[] {
-            fInit, 0, imgW / 2.0,
-            0, fInit, imgH / 2.0,
-            0, 0, 1
-        }, 3, 3);
-        using var distCoeffs = MatFromArray(new double[5], 5, 1);
-        using var rvecs = new VectorOfMat();
-        using var tvecs = new VectorOfMat();
 
-        double rmse = ArucoInvoke.CalibrateCameraCharuco(
-            allCharucoCorners, allCharucoIds, board, imgSize,
-            cameraMatrix, distCoeffs,
-            rvecs, tvecs,
-            CalibType.Default | CalibType.UseIntrinsicGuess,
-            new MCvTermCriteria(30, 0.001));
-
-        double[] cm = new double[9];
-        double[] dc = new double[5];
-        Marshal.Copy(cameraMatrix.DataPointer, cm, 0, 9);
-        Marshal.Copy(distCoeffs.DataPointer, dc, 0, Math.Min(5, distCoeffs.Rows * distCoeffs.Cols));
-
-        return new CameraIntrinsics
+        CameraIntrinsics? RunOpenCv(CalibType flags)
         {
-            CameraMatrix = cm,
-            DistCoeffs = dc,
-            ReprojectionError = rmse,
-            UsedViewCount = validCount,
-            CalibratedImageWidth = imgW,
-            CalibratedImageHeight = imgH
-        };
+            using var cameraMatrix = MatFromArray(new double[] {
+                fInit, 0, imgW / 2.0,
+                0, fInit, imgH / 2.0,
+                0, 0, 1
+            }, 3, 3);
+            using var distCoeffs = MatFromArray(new double[5], 5, 1);
+            using var rvecs = new VectorOfMat();
+            using var tvecs = new VectorOfMat();
+
+            double rmse;
+            try
+            {
+                rmse = ArucoInvoke.CalibrateCameraCharuco(
+                    allCharucoCorners, allCharucoIds, board, imgSize,
+                    cameraMatrix, distCoeffs, rvecs, tvecs,
+                    flags, new MCvTermCriteria(30, 0.001));
+            }
+            catch
+            {
+                return null;
+            }
+
+            double[] cm = new double[9];
+            double[] dc = new double[5];
+            Marshal.Copy(cameraMatrix.DataPointer, cm, 0, 9);
+            Marshal.Copy(distCoeffs.DataPointer, dc, 0, Math.Min(5, distCoeffs.Rows * distCoeffs.Cols));
+
+            if (double.IsNaN(rmse) || double.IsInfinity(rmse)) return null;
+            return new CameraIntrinsics
+            {
+                CameraMatrix = cm,
+                DistCoeffs = dc,
+                ReprojectionError = rmse,
+                UsedViewCount = validCount,
+                CalibratedImageWidth = imgW,
+                CalibratedImageHeight = imgH
+            };
+        }
+
+        var baseFlags = CalibType.UseIntrinsicGuess | CalibType.FixK3 | CalibType.ZeroTangentDist;
+        var res = RunOpenCv(baseFlags);
+        if (res != null &&
+            Math.Abs(res.DistCoeffs[0]) <= 5.0 &&
+            Math.Abs(res.DistCoeffs[1]) <= 5.0 &&
+            IsDistortionMonotonic(imgW, imgH, res.CameraMatrix[0], res.CameraMatrix[4],
+                res.CameraMatrix[2], res.CameraMatrix[5], res.DistCoeffs[0], res.DistCoeffs[1]))
+        {
+            return res;
+        }
+
+        var fallback = RunOpenCv(baseFlags | CalibType.FixK2);
+        return fallback ?? res;
     }
 
     public (double[] rvec, double[] tvec, double reprojError)? SolveCameraPose(
@@ -388,22 +968,25 @@ public class CameraCalibrationEngine
 
     /// <summary>
     /// Converts a captured scan frame to a 32bpp ARGB bitmap whose alpha is:
-    /// - zero outside the valid region of the undistorted image (lens distortion
-    ///   pulls content away from the borders, leaving black margins otherwise), and
-    /// - feathered to zero over the outer edge fraction of each side so overlapping
-    ///   scan frames blend together without hard seams.
+    /// - zero outside the valid interior region of the undistorted image (eroding the
+    ///   black-interpolated border halo that appears when distortion pulls content inward), and
+    /// - smoothly feathered inward from the valid boundary via a distance transform so
+    ///   overlapping scan frames blend together without hard seams.
     /// </summary>
     public static Bitmap CreateScanFrame(Bitmap src, CameraIntrinsics? intrinsics, float featherFraction = 0.12f)
     {
         int w = src.Width, h = src.Height;
         var dst = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
 
-        byte[]? validity = (intrinsics != null && intrinsics.IsValid)
-            ? GetUndistortValidity(w, h, intrinsics)
-            : null;
-
-        float featherX = Math.Max(1f, w * featherFraction);
-        float featherY = Math.Max(1f, h * featherFraction);
+        byte[]? alphaMask = null;
+        if (featherFraction > 0f)
+        {
+            alphaMask = GetFeatheredScanAlpha(w, h, intrinsics, featherFraction);
+        }
+        else if (intrinsics != null && intrinsics.IsValid)
+        {
+            alphaMask = GetUndistortValidity(w, h, intrinsics);
+        }
 
         var srcData = src.LockBits(new Rectangle(0, 0, w, h),
             System.Drawing.Imaging.ImageLockMode.ReadOnly, src.PixelFormat);
@@ -413,37 +996,37 @@ public class CameraCalibrationEngine
         try
         {
             int srcChannels = System.Drawing.Image.GetPixelFormatSize(src.PixelFormat) / 8;
+            byte[] srcRow = new byte[w * srcChannels];
+            byte[] dstRow = new byte[w * 4];
+
             for (int y = 0; y < h; y++)
             {
-                IntPtr sp = srcData.Scan0 + y * srcData.Stride;
-                IntPtr dp = dstData.Scan0 + y * dstData.Stride;
-                float ay = Math.Min(1f, Math.Min(y, h - 1 - y) / featherY);
+                Marshal.Copy(srcData.Scan0 + y * srcData.Stride, srcRow, 0, srcRow.Length);
+                int rowOff = y * w;
                 for (int x = 0; x < w; x++)
                 {
                     int soff = x * srcChannels;
                     byte b, g, r;
                     if (srcChannels >= 3)
                     {
-                        b = Marshal.ReadByte(sp + soff);
-                        g = Marshal.ReadByte(sp + soff + 1);
-                        r = Marshal.ReadByte(sp + soff + 2);
+                        b = srcRow[soff];
+                        g = srcRow[soff + 1];
+                        r = srcRow[soff + 2];
                     }
                     else
                     {
-                        byte gray = Marshal.ReadByte(sp + soff);
+                        byte gray = srcRow[soff];
                         b = g = r = gray;
                     }
 
-                    float ax = Math.Min(1f, Math.Min(x, w - 1 - x) / featherX);
-                    float alpha = Math.Min(ax, ay);
-                    if (validity != null) alpha *= validity[y * w + x] / 255f;
-
+                    byte a = alphaMask != null ? alphaMask[rowOff + x] : (byte)255;
                     int doff = x * 4;
-                    Marshal.WriteByte(dp + doff, b);
-                    Marshal.WriteByte(dp + doff + 1, g);
-                    Marshal.WriteByte(dp + doff + 2, r);
-                    Marshal.WriteByte(dp + doff + 3, (byte)(alpha * 255f));
+                    dstRow[doff] = b;
+                    dstRow[doff + 1] = g;
+                    dstRow[doff + 2] = r;
+                    dstRow[doff + 3] = a;
                 }
+                Marshal.Copy(dstRow, 0, dstData.Scan0 + y * dstData.Stride, dstRow.Length);
             }
         }
         finally
@@ -456,17 +1039,25 @@ public class CameraCalibrationEngine
 
     private static readonly object ValidityCacheLock = new();
     private static readonly Dictionary<(int W, int H, long Key), byte[]> ValidityCache = new();
+    private static readonly Dictionary<(int W, int H, long Key, int FeatherBits), byte[]> FeatheredAlphaCache = new();
 
-    /// <summary>
-    /// Per-pixel mask of the undistorted image: 255 where the undistortion has source
-    /// data, 0 in the black margins that appear when distortion pulls content inward.
-    /// Computed once per (size, intrinsics) and cached.
-    /// </summary>
-    private static byte[] GetUndistortValidity(int w, int h, CameraIntrinsics intrinsics)
+    private static long ComputeIntrinsicsKey(CameraIntrinsics? intrinsics)
     {
+        if (intrinsics == null || !intrinsics.IsValid) return 0L;
         long key = 17;
         foreach (var v in intrinsics.CameraMatrix) key = key * 31 + BitConverter.DoubleToInt64Bits(v);
         foreach (var v in intrinsics.DistCoeffs) key = key * 31 + BitConverter.DoubleToInt64Bits(v);
+        return key;
+    }
+
+    /// <summary>
+    /// Per-pixel mask of the undistorted image: 255 strictly inside the valid source
+    /// region (2 px eroded from image boundaries to drop the black interpolation halo),
+    /// 0 outside. Computed once per (size, intrinsics) and cached.
+    /// </summary>
+    private static byte[] GetUndistortValidity(int w, int h, CameraIntrinsics intrinsics)
+    {
+        long key = ComputeIntrinsicsKey(intrinsics);
 
         lock (ValidityCacheLock)
         {
@@ -483,6 +1074,30 @@ public class CameraCalibrationEngine
         return mask;
     }
 
+    private static byte[] GetFeatheredScanAlpha(int w, int h, CameraIntrinsics? intrinsics, float featherFraction)
+    {
+        long key = ComputeIntrinsicsKey(intrinsics);
+        int featherBits = BitConverter.SingleToInt32Bits(featherFraction);
+
+        lock (ValidityCacheLock)
+        {
+            if (FeatheredAlphaCache.TryGetValue((w, h, key, featherBits), out var cached)) return cached;
+        }
+
+        byte[]? validity = (intrinsics != null && intrinsics.IsValid)
+            ? GetUndistortValidity(w, h, intrinsics)
+            : null;
+
+        var alpha = ComputeFeatheredScanAlpha(w, h, validity, featherFraction);
+
+        lock (ValidityCacheLock)
+        {
+            if (FeatheredAlphaCache.Count > 16) FeatheredAlphaCache.Clear();
+            FeatheredAlphaCache[(w, h, key, featherBits)] = alpha;
+        }
+        return alpha;
+    }
+
     private static byte[] ComputeUndistortValidity(int w, int h, CameraIntrinsics intrinsics)
     {
         using var cm = MatFromArray(intrinsics.CameraMatrix, 3, 3);
@@ -493,16 +1108,120 @@ public class CameraCalibrationEngine
         var size = new System.Drawing.Size(w, h);
         CvInvoke.InitUndistortRectifyMap(cm, dc, identity, cm, size, DepthType.Cv32F, 1, mapX, mapY);
 
-        // Remapping a white image shows exactly where the undistortion has source
-        // data: 255 inside, 0 (border value) outside.
-        using var white = new Mat(h, w, DepthType.Cv8U, 1);
-        white.SetTo(new MCvScalar(255));
-        using var validity = new Mat();
-        CvInvoke.Remap(white, validity, mapX, mapY, Inter.Linear, BorderType.Constant, new MCvScalar(0));
-
         var bytes = new byte[w * h];
-        Marshal.Copy(validity.DataPointer, bytes, 0, bytes.Length);
+        float[] rowX = new float[w];
+        float[] rowY = new float[w];
+        float maxX = w - 3f;
+        float maxY = h - 3f;
+
+        for (int y = 0; y < h; y++)
+        {
+            Marshal.Copy(mapX.DataPointer + y * mapX.Step, rowX, 0, w);
+            Marshal.Copy(mapY.DataPointer + y * mapY.Step, rowY, 0, w);
+            int off = y * w;
+            for (int x = 0; x < w; x++)
+            {
+                float sx = rowX[x];
+                float sy = rowY[x];
+                bytes[off + x] = (sx >= 2f && sx <= maxX && sy >= 2f && sy <= maxY) ? (byte)255 : (byte)0;
+            }
+        }
         return bytes;
+    }
+
+    private static byte[] ComputeFeatheredScanAlpha(int w, int h, byte[]? validity, float featherFraction)
+    {
+        using var mask = new Mat(h, w, DepthType.Cv8U, 1);
+        if (validity != null)
+        {
+            byte[] row = new byte[w];
+            for (int y = 0; y < h; y++)
+            {
+                Buffer.BlockCopy(validity, y * w, row, 0, w);
+                if (y == 0 || y == h - 1)
+                    Array.Clear(row, 0, w);
+                else
+                {
+                    row[0] = 0;
+                    row[w - 1] = 0;
+                }
+                Marshal.Copy(row, 0, mask.DataPointer + y * mask.Step, w);
+            }
+        }
+        else
+        {
+            mask.SetTo(new MCvScalar(255));
+            byte[] zeros = new byte[w];
+            Marshal.Copy(zeros, 0, mask.DataPointer, w);
+            if (h > 1) Marshal.Copy(zeros, 0, mask.DataPointer + (h - 1) * mask.Step, w);
+            for (int y = 0; y < h; y++)
+            {
+                Marshal.WriteByte(mask.DataPointer + y * mask.Step, 0);
+                if (w > 1) Marshal.WriteByte(mask.DataPointer + y * mask.Step + (w - 1), 0);
+            }
+        }
+
+        using var dist = new Mat();
+        CvInvoke.DistanceTransform(mask, dist, null, DistType.L2, 3, DistLabelType.CComp);
+
+        float featherPx = Math.Max(1f, Math.Min(w, h) * featherFraction);
+        var alpha = new byte[w * h];
+        float[] distRow = new float[w];
+        for (int y = 0; y < h; y++)
+        {
+            Marshal.Copy(dist.DataPointer + y * dist.Step, distRow, 0, w);
+            int off = y * w;
+            for (int x = 0; x < w; x++)
+            {
+                float t = Math.Clamp(distRow[x] / featherPx, 0f, 1f);
+                float smooth = t * t * (3f - 2f * t);
+                alpha[off + x] = (byte)(smooth * 255f);
+            }
+        }
+        return alpha;
+    }
+
+    /// <summary>
+    /// Returns the valid horizontal and vertical fraction of the undistorted frame
+    /// along its midlines, clamped to [0.5, 1.0]. Under pincushion distortion (k1 &gt; 0),
+    /// undistortion shrinks valid content inward; scan grid step uses this scale so
+    /// neighboring tiles overlap cleanly without gaps.
+    /// </summary>
+    public static (float fracX, float fracY) ComputeValidFovScale(int w, int h, CameraIntrinsics? intrinsics)
+    {
+        if (w <= 0 || h <= 0 || intrinsics == null || !intrinsics.IsValid)
+            return (1f, 1f);
+
+        byte[] validity = GetUndistortValidity(w, h, intrinsics);
+
+        int midY = h / 2;
+        int rowOff = midY * w;
+        int firstX = -1, lastX = -1;
+        for (int x = 0; x < w; x++)
+        {
+            if (validity[rowOff + x] > 0)
+            {
+                if (firstX < 0) firstX = x;
+                lastX = x;
+            }
+        }
+        int spanX = (firstX >= 0) ? (lastX - firstX + 1) : w;
+        float fracX = spanX >= w - 6 ? 1f : Math.Clamp((float)spanX / w, 0.5f, 1f);
+
+        int midX = w / 2;
+        int firstY = -1, lastY = -1;
+        for (int y = 0; y < h; y++)
+        {
+            if (validity[y * w + midX] > 0)
+            {
+                if (firstY < 0) firstY = y;
+                lastY = y;
+            }
+        }
+        int spanY = (firstY >= 0) ? (lastY - firstY + 1) : h;
+        float fracY = spanY >= h - 6 ? 1f : Math.Clamp((float)spanY / h, 0.5f, 1f);
+
+        return (fracX, fracY);
     }
 
     public SizeF ComputeFovMm(float cameraHeightMm, CameraIntrinsics intrinsics)

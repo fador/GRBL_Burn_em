@@ -21,10 +21,12 @@ public static class CameraOverlayMapper
     /// <summary>
     /// Rectifies the frame into world coordinates (mm, Y-up) and returns the bitmap
     /// plus the world top-left position and size of the rectified overlay rectangle.
+    /// If valid intrinsics are provided, the frame is undistorted before warping.
     /// </summary>
     public static bool TryCreateRectifiedOverlay(
         Bitmap frame, double[] homography,
-        out Bitmap rectified, out PointF worldTopLeft, out SizeF worldSize)
+        out Bitmap rectified, out PointF worldTopLeft, out SizeF worldSize,
+        CameraIntrinsics? intrinsics = null)
     {
         rectified = null!;
         worldTopLeft = PointF.Empty;
@@ -64,7 +66,17 @@ public static class CameraOverlayMapper
             int destW = Math.Max(1, (int)Math.Round(worldW * pxPerMm));
             int destH = Math.Max(1, (int)Math.Round(worldH * pxPerMm));
 
-            using var frameMat = CameraCalibrationEngine.BitmapToMat(frame);
+            using var rawMat = CameraCalibrationEngine.BitmapToMat(frame);
+            Mat sourceMat = rawMat;
+            Mat? undistortedMat = null;
+            if (intrinsics != null && intrinsics.IsValid)
+            {
+                var scaled = CameraCalibrationEngine.ScaleIntrinsics(intrinsics, frame.Width, frame.Height);
+                var engine = new CameraCalibrationEngine(new CharucoBoardConfig());
+                undistortedMat = engine.UndistortImage(rawMat, scaled);
+                sourceMat = undistortedMat;
+            }
+            using var _ = undistortedMat;
 
             // World -> image is the inverse homography. Compose it with the world -> pixel
             // mapping: px = (wx - minX)*s, py = (maxY - wy)*s (image y points down).
@@ -96,7 +108,7 @@ public static class CameraOverlayMapper
 
             using var mMat = MatFromArray(m, 3, 3);
             using var warped = new Mat();
-            CvInvoke.WarpPerspective(frameMat, warped, mMat,
+            CvInvoke.WarpPerspective(sourceMat, warped, mMat,
                 new System.Drawing.Size(destW, destH), Inter.Linear);
 
             rectified = CameraCalibrationEngine.MatToBitmap(warped);

@@ -44,7 +44,10 @@ namespace grbl_burn_em.Data
         
         public CalibrationStore CalibrationStore { get; private set; } = new();
         public List<CapturedFrame> CapturedFrames { get; private set; } = new List<CapturedFrame>();
-        private object _framesLock = new object();
+        private readonly object _framesLock = new object();
+        private ScanMosaicBuilder? _mosaicBuilder;
+        public Bitmap? CompositeScanImage { get; private set; }
+        public RectangleF CompositeScanBounds { get; private set; }
 
         /// <summary>Size of the most recently received camera frame (used to scale
         /// intrinsics to the live resolution before undistortion / FOV math).</summary>
@@ -64,12 +67,38 @@ namespace grbl_burn_em.Data
             }
         }
 
+        public void BeginScanMosaic(RectangleF bounds)
+        {
+            lock (_framesLock)
+            {
+                _mosaicBuilder = new ScanMosaicBuilder(bounds);
+                CompositeScanBounds = bounds;
+                CompositeScanImage?.Dispose();
+                CompositeScanImage = null;
+            }
+        }
+
+        public bool WithCompositeScan(Action<Bitmap, RectangleF> drawAction)
+        {
+            lock (_framesLock)
+            {
+                if (CompositeScanImage == null || CompositeScanBounds.Width <= 0 || CompositeScanBounds.Height <= 0)
+                    return false;
+                drawAction(CompositeScanImage, CompositeScanBounds);
+                return true;
+            }
+        }
+
         public void ClearCapturedFrames()
         {
             lock (_framesLock)
             {
                 foreach (var f in CapturedFrames) f.Image?.Dispose();
                 CapturedFrames.Clear();
+                _mosaicBuilder = null;
+                CompositeScanBounds = RectangleF.Empty;
+                CompositeScanImage?.Dispose();
+                CompositeScanImage = null;
             }
         }
 
@@ -473,9 +502,45 @@ namespace grbl_burn_em.Data
                     ? CameraCalibrationEngine.ScaleIntrinsics(CalibrationStore.Intrinsics, frame.Width, frame.Height)
                     : null;
                 using Bitmap scanFrame = CameraCalibrationEngine.CreateScanFrame(frame, scaledIntrinsics);
+
+                ScanMosaicBuilder? builder;
                 lock (_framesLock)
                 {
                     CapturedFrames.Add(new CapturedFrame(scanFrame, worldX, worldY, width, height));
+                    if (_mosaicBuilder == null)
+                    {
+                        var profile = AppConfiguration.Instance.ActiveProfile;
+                        float workW = profile.WorkAreaWidth > 0 ? profile.WorkAreaWidth : 400f;
+                        float workH = profile.WorkAreaHeight > 0 ? profile.WorkAreaHeight : 400f;
+                        string origin = AppConfiguration.Instance.WorkOrigin;
+                        float bx = origin == "Center" ? -workW / 2f : 0f;
+                        float by = origin == "TopLeft" ? -workH : (origin == "Center" ? -workH / 2f : 0f);
+                        var defaultBounds = new RectangleF(bx, by, workW, workH);
+                        _mosaicBuilder = new ScanMosaicBuilder(defaultBounds);
+                        CompositeScanBounds = defaultBounds;
+                    }
+                    builder = _mosaicBuilder;
+                }
+
+                Bitmap? newComposite = null;
+                lock (builder)
+                {
+                    builder.AddFrame(scanFrame, worldX, worldY, width, height);
+                    newComposite = builder.RenderBitmap();
+                }
+
+                lock (_framesLock)
+                {
+                    if (_mosaicBuilder == builder)
+                    {
+                        var old = CompositeScanImage;
+                        CompositeScanImage = newComposite;
+                        old?.Dispose();
+                    }
+                    else
+                    {
+                        newComposite.Dispose();
+                    }
                 }
             }
             return true;

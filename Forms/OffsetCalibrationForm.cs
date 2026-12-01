@@ -17,7 +17,7 @@ public partial class OffsetCalibrationForm : Form
     private PictureBox _picPreview = null!;
     private Label _lblInfo = null!;
     private Label _lblOffset = null!;
-    private Label _lblHeight = null!;
+    private NumericUpDown _nudOffsetZ = null!;
     private Button _btnChArUco = null!;
     private Button _btnSave = null!;
 
@@ -65,8 +65,11 @@ public partial class OffsetCalibrationForm : Form
             parts.Append($"Offset: ({store.Offset!.OffsetX:F1},{store.Offset.OffsetY:F1},{store.Offset.OffsetZ:F1})mm. ");
             if (_offsetX == 0 && _offsetY == 0 && _offsetZ == 0)
             {
-                _lblOffset.Text = $"Offset: ({store.Offset.OffsetX:F1}, {store.Offset.OffsetY:F1}) mm";
-                _lblHeight.Text = $"Height: {store.Offset.OffsetZ:F1} mm";
+                _offsetX = store.Offset.OffsetX;
+                _offsetY = store.Offset.OffsetY;
+                _offsetZ = store.Offset.OffsetZ;
+                _lblOffset.Text = $"Offset: ({_offsetX:F1}, {_offsetY:F1}) mm";
+                _nudOffsetZ.Value = Math.Clamp((decimal)_offsetZ, _nudOffsetZ.Minimum, _nudOffsetZ.Maximum);
             }
         }
 
@@ -157,8 +160,16 @@ public partial class OffsetCalibrationForm : Form
         _lblOffset = new Label { Text = "Offset: -- mm", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, AutoSize = false, Height = 25 };
         sidePanel.Controls.Add(_lblOffset, 0, 6);
 
-        _lblHeight = new Label { Text = "Height: -- mm", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, AutoSize = false, Height = 25 };
-        sidePanel.Controls.Add(_lblHeight, 0, 7);
+        var heightPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, AutoSize = true, WrapContents = false };
+        heightPanel.Controls.Add(new Label { Text = "Height Z (mm):", AutoSize = true, Margin = new Padding(0, 5, 4, 0) });
+        _nudOffsetZ = new NumericUpDown { Minimum = 0, Maximum = 1000, DecimalPlaces = 1, Width = 75, Value = 0 };
+        _nudOffsetZ.ValueChanged += (s, e) =>
+        {
+            _offsetZ = (float)_nudOffsetZ.Value;
+            _btnSave.Enabled = _offsetX != 0 || _offsetY != 0 || _offsetZ != 0;
+        };
+        heightPanel.Controls.Add(_nudOffsetZ);
+        sidePanel.Controls.Add(heightPanel, 0, 7);
 
         _btnSave = new Button { Text = "Save Offset", Dock = DockStyle.Fill, Height = 35, Enabled = false };
         _btnSave.Click += (s, e) => SaveOffset();
@@ -300,7 +311,7 @@ public partial class OffsetCalibrationForm : Form
             _offsetZ = oz;
 
             _lblOffset.Text = $"Offset: ({_offsetX:F1}, {_offsetY:F1}) mm";
-            _lblHeight.Text = $"Height: {_offsetZ:F1} mm";
+            _nudOffsetZ.Value = Math.Clamp((decimal)_offsetZ, _nudOffsetZ.Minimum, _nudOffsetZ.Maximum);
             _lblInfo.Text = $"Detected! RMSE: {reproj:F3} px  Board at ({boardWx:F0},{boardWy:F0})";
             _btnSave.Enabled = true;
         }
@@ -371,6 +382,7 @@ public partial class OffsetCalibrationForm : Form
 
     private void SaveOffset()
     {
+        _offsetZ = (float)_nudOffsetZ.Value;
         var store = CalibrationStore.Load();
         store.Offset = new HeadMountedOffset
         {

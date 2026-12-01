@@ -476,7 +476,8 @@ namespace grbl_burn_em.Controls
 
                     if (!CameraOverlayMapper.TryCreateRectifiedOverlay(
                             frame, store.Registration!.Homography,
-                            out var rectified, out var worldPos, out var worldSize))
+                            out var rectified, out var worldPos, out var worldSize,
+                            store.HasIntrinsics ? store.Intrinsics : null))
                     {
                         frame.Dispose();
                         return;
@@ -509,7 +510,7 @@ namespace grbl_burn_em.Controls
                 SizeF overlaySize = new SizeF(config.CameraOverlayWidth, config.CameraOverlayHeight);
                 Bitmap displayFrame = frame;
 
-                if (config.CameraIsMounted && store.HasOffset && store.HasIntrinsics && store.Offset!.OffsetZ > 0)
+                if (store.HasIntrinsics)
                 {
                     if (Environment.TickCount64 - _lastOverlayProcessMs < 100)
                     {
@@ -522,16 +523,21 @@ namespace grbl_burn_em.Controls
                     if (intrinsics.CameraMatrix != null && intrinsics.CameraMatrix.Length >= 9 &&
                         intrinsics.CameraMatrix[0] > 0 && intrinsics.CameraMatrix[4] > 0)
                     {
-                        var (fovW, fovH, shiftX, shiftY) = CameraCalibrationEngine.ComputeScanGeometry(
-                            intrinsics, store.Offset.OffsetZ, frame.Width, frame.Height);
-                        var headPos = SerialInterface.Instance.MachinePosition;
-                        float camX = headPos.X + store.Offset.OffsetX + shiftX;
-                        float camY = headPos.Y + store.Offset.OffsetY + shiftY;
-                        overlayPos = new PointF(camX - fovW / 2f, camY - fovH / 2f);
-                        overlaySize = new SizeF(fovW, fovH);
+                        if (config.CameraIsMounted && store.HasOffset && store.Offset!.OffsetZ > 0)
+                        {
+                            var (fovW, fovH, shiftX, shiftY) = CameraCalibrationEngine.ComputeScanGeometry(
+                                intrinsics, store.Offset.OffsetZ, frame.Width, frame.Height);
+                            var headPos = SerialInterface.Instance.MachinePosition;
+                            float camX = headPos.X + store.Offset.OffsetX + shiftX;
+                            float camY = headPos.Y + store.Offset.OffsetY + shiftY;
+                            overlayPos = new PointF(camX - fovW / 2f, camY - fovH / 2f);
+                            overlaySize = new SizeF(fovW, fovH);
+                        }
 
-                        displayFrame = CameraManager.Instance.UndistortFrame(frame);
+                        var scaled = CameraCalibrationEngine.ScaleIntrinsics(intrinsics, frame.Width, frame.Height);
+                        using var undistorted = CameraManager.Instance.UndistortFrame(frame);
                         frame.Dispose();
+                        displayFrame = CameraCalibrationEngine.CreateScanFrame(undistorted, scaled, featherFraction: 0f);
                     }
                 }
 

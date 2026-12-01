@@ -78,21 +78,38 @@ namespace grbl_burn_em.Controls
             // 1. Draw Composite/Scanned Images (Head Mounted Backlog)
             if (config.CameraIsMounted)
             {
+                 float opacity = config.CameraOverlayOpacity;
+                 if (opacity <= 0) return;
+
+                 System.Drawing.Imaging.ColorMatrix cm = new System.Drawing.Imaging.ColorMatrix();
+                 cm.Matrix33 = opacity;
+                 using var ia = new System.Drawing.Imaging.ImageAttributes();
+                 ia.SetColorMatrix(cm);
+
+                 bool drewComposite = CameraManager.Instance.WithCompositeScan((composite, bounds) =>
+                 {
+                     try
+                     {
+                         PointF[] destPoints = {
+                             new PointF(bounds.X, bounds.Y),
+                             new PointF(bounds.X + bounds.Width, bounds.Y),
+                             new PointF(bounds.X, bounds.Y + bounds.Height)
+                         };
+                         g.DrawImage(composite, destPoints,
+                             new RectangleF(0, 0, composite.Width, composite.Height),
+                             GraphicsUnit.Pixel, ia);
+                     }
+                     catch {}
+                 });
+
+                 if (drewComposite) return;
+
                  var list = CameraManager.Instance.GetCapturedFramesSnapshot();
-                 
                  if (list.Count > 0)
                  {
-                     float opacity = config.CameraOverlayOpacity;
-                     if (opacity <= 0) return;
-                     
-                     System.Drawing.Imaging.ColorMatrix cm = new System.Drawing.Imaging.ColorMatrix();
-                     cm.Matrix33 = opacity;
-                     using var ia = new System.Drawing.Imaging.ImageAttributes();
-                     ia.SetColorMatrix(cm);
-
-                     foreach(var frame in list)
+                     foreach (var frame in list)
                      {
-                         try 
+                         try
                          {
                              // Frame.WorldX/Y is Center of Camera
                              // Frame.Width/Height is FOV size
@@ -100,14 +117,14 @@ namespace grbl_burn_em.Controls
                              // the frame's top row maps to the world's -Y side.
                              float x = frame.WorldX - frame.Width / 2;
                              float y = frame.WorldY - frame.Height / 2;
-                             
+
                              PointF[] destPoints = {
                                  new PointF(x, y),                 // frame top (World -Y side)
                                  new PointF(x + frame.Width, y),   // UR
                                  new PointF(x, y + frame.Height)   // frame bottom (World +Y side)
                              };
-                             
-                             g.DrawImage(frame.Image, destPoints, 
+
+                             g.DrawImage(frame.Image, destPoints,
                                  new RectangleF(0, 0, frame.Image.Width, frame.Image.Height),
                                  GraphicsUnit.Pixel, ia);
                          }

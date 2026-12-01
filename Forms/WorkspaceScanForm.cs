@@ -180,6 +180,9 @@ public partial class WorkspaceScanForm : Form
             float fovH = config.CameraOverlayHeight;
             float shiftX = 0f;
             float shiftY = 0f;
+            float validFracX = 1f;
+            float validFracY = 1f;
+            string warningPrefix = "";
 
             var store = CameraManager.Instance.CalibrationStore;
             if (store.HasIntrinsics && store.HasOffset && store.Offset!.OffsetZ > 0)
@@ -197,11 +200,20 @@ public partial class WorkspaceScanForm : Form
 
                     (fovW, fovH, shiftX, shiftY) =
                         CameraCalibrationEngine.ComputeScanGeometry(intrinsics, z, fw, fh);
+
+                    var scaled = CameraCalibrationEngine.ScaleIntrinsics(intrinsics, fw, fh);
+                    (validFracX, validFracY) = CameraCalibrationEngine.ComputeValidFovScale(fw, fh, scaled);
                 }
             }
             else if (!store.HasIntrinsics)
             {
-                _lblStatus.Text = "Lens not calibrated - frames will NOT be undistorted.";
+                warningPrefix = "Lens not calibrated - frames will NOT be undistorted. ";
+                _lblStatus.Text = warningPrefix.Trim();
+            }
+            else if (!store.HasOffset || store.Offset!.OffsetZ <= 0)
+            {
+                warningPrefix = "OffsetZ not set - using fallback overlay FOV. ";
+                _lblStatus.Text = warningPrefix.Trim();
             }
 
             if (fovW <= 10) fovW = config.CameraOverlayWidth;
@@ -223,12 +235,17 @@ public partial class WorkspaceScanForm : Form
             float offX = store.Offset?.OffsetX ?? config.CameraOverlayX;
             float offY = store.Offset?.OffsetY ?? config.CameraOverlayY;
 
-            var points = ComputeScanGridPoints(workW, workH, fovW, fovH, offX, offY, overlap);
+            var points = ComputeScanGridPoints(
+                workW, workH, fovW * validFracX, fovH * validFracY, offX, offY, overlap);
 
             CameraManager.Instance.ClearCapturedFrames();
+            string origin = config.WorkOrigin;
+            float mosaicX = origin == "Center" ? -workW / 2f : 0f;
+            float mosaicY = origin == "TopLeft" ? -workH : (origin == "Center" ? -workH / 2f : 0f);
+            CameraManager.Instance.BeginScanMosaic(new RectangleF(mosaicX, mosaicY, workW, workH));
             MainForm.Instance?.InvalidateWorkbench();
             int total = points.Count;
-            _lblStatus.Text = $"Scanning 0/{total}...";
+            _lblStatus.Text = $"{warningPrefix}Scanning 0/{total}...";
 
             float travelSpeed = (float)_nudSpeed.Value;
             int settleMs = (int)_nudSettleMs.Value;
