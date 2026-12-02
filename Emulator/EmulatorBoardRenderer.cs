@@ -14,12 +14,10 @@ namespace grbl_burn_em_emulator;
 public static class EmulatorBoardRenderer
 {
     /// <summary>
-    /// Draws the board so that its origin corner (outer top-left corner of the printed
-    /// board) is placed at CNC (boardX, boardY) and the board extends toward +X/+Y,
-    /// matching the registration convention.
-    /// The board image is flipped vertically because the bed bitmap's +Y axis points
-    /// down while CNC +Y points up; VirtualCamera flips the feed back so the markers
-    /// appear unmirrored to the application (ArUco markers are not mirror-symmetric).
+    /// Draws the board right-side up and unmirrored onto the bed bitmap so that
+    /// the bottom-left corner of the board squares sits at CNC (boardX, boardY) and
+    /// the board extends toward +X/+Y (top-left of board squares at (boardX, boardY + boardSizeMm)).
+    /// Matches standard top-down overhead cameras where image +Y points down (CNC -Y).
     /// </summary>
     /// <param name="bed">Bed bitmap to draw on.</param>
     /// <param name="scale">Bed pixels per mm.</param>
@@ -51,11 +49,10 @@ public static class EmulatorBoardRenderer
         ArucoInvoke.GenerateImage(board, new Size(imgW, imgH), boardImg, margin, 1);
 
         using var srcBmp = MatToRgbBitmap(boardImg);
-        srcBmp.RotateFlip(RotateFlipType.RotateNoneFlipY);
 
         // The bitmap contains a 1-square margin on each side. Scale so the board region
-        // (squares x squares) maps to the physical board size and place the board origin
-        // (bottom-left of the board region after the flip) at CNC (boardX, boardY).
+        // (squares x squares) maps to the physical board size and place the board bottom-left
+        // corner at CNC (boardX, boardY).
         float scalePx = boardPx / (float)squares / pxPerSquare;
         int destW = (int)MathF.Round(imgW * scalePx);
         int destH = (int)MathF.Round(imgH * scalePx);

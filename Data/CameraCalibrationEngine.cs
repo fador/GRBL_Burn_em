@@ -298,6 +298,7 @@ public class CameraCalibrationEngine
 
         var viewAngles = new List<double>();
         var viewScales = new List<double>();
+        var trapRatios = new List<double>();
         double maxTrapRatio = 1.0;
 
         foreach (var v in views)
@@ -358,9 +359,17 @@ public class CameraCalibrationEngine
                     double leftLen = Dist2D(v.ImgPts[i], v.ImgPts[bl]);
                     double rightLen = Dist2D(v.ImgPts[tr], v.ImgPts[br]);
                     if (topLen > 1 && botLen > 1)
-                        maxTrapRatio = Math.Max(maxTrapRatio, Math.Max(topLen, botLen) / Math.Min(topLen, botLen));
+                    {
+                        double r = Math.Max(topLen, botLen) / Math.Min(topLen, botLen);
+                        trapRatios.Add(r);
+                        maxTrapRatio = Math.Max(maxTrapRatio, r);
+                    }
                     if (leftLen > 1 && rightLen > 1)
-                        maxTrapRatio = Math.Max(maxTrapRatio, Math.Max(leftLen, rightLen) / Math.Min(leftLen, rightLen));
+                    {
+                        double r = Math.Max(leftLen, rightLen) / Math.Min(leftLen, rightLen);
+                        trapRatios.Add(r);
+                        maxTrapRatio = Math.Max(maxTrapRatio, r);
+                    }
                 }
             }
 
@@ -384,9 +393,17 @@ public class CameraCalibrationEngine
         double maxScale = viewScales.Max();
         double scaleRatio = minScale > 1e-6 ? maxScale / minScale : double.MaxValue;
 
+        double medianTrapRatio = 1.0;
+        if (trapRatios.Count > 0)
+        {
+            trapRatios.Sort();
+            medianTrapRatio = trapRatios[trapRatios.Count / 2];
+        }
+
         return maxAngDiff < (10.0 * Math.PI / 180.0)
             && scaleRatio < 1.4
-            && maxTrapRatio < 1.15;
+            && medianTrapRatio < 1.15
+            && maxTrapRatio < 1.35;
     }
 
     private static double Dist2D(PointF a, PointF b)
@@ -456,6 +473,17 @@ public class CameraCalibrationEngine
         var sol1 = SolveCoplanarLM(views, imgW, imgH, fBase, p1, fitK2: false);
         if (sol1 == null) return null;
 
+        var weights = ComputeRobustCornerWeights(views, sol1.Value.Params, fBase, fitK2: false, out bool hasOutliers);
+        if (hasOutliers && weights != null)
+        {
+            var sol1Robust = SolveCoplanarLM(views, imgW, imgH, fBase, sol1.Value.Params, fitK2: false, cornerWeights: weights);
+            if (sol1Robust != null)
+            {
+                sol1 = sol1Robust;
+                weights = ComputeRobustCornerWeights(views, sol1.Value.Params, fBase, fitK2: false, out _);
+            }
+        }
+
         var (bestParams, rmse1, fx1, fy1, maxR2) = sol1.Value;
         double[] acceptedParams = bestParams;
         bool usedK2 = false;
@@ -471,7 +499,7 @@ public class CameraCalibrationEngine
             p2[7] = 0.0;
             Array.Copy(bestParams, 7, p2, 8, 2 * nViews);
 
-            var sol2 = SolveCoplanarLM(views, imgW, imgH, fBase, p2, fitK2: true);
+            var sol2 = SolveCoplanarLM(views, imgW, imgH, fBase, p2, fitK2: true, cornerWeights: weights);
             if (sol2 != null)
             {
                 var (prm2, rmse2, fx2, fy2, _) = sol2.Value;
@@ -636,8 +664,94 @@ public class CameraCalibrationEngine
         return false;
     }
 
+    private static double[][]? ComputeRobustCornerWeights(
+        List<DetectedView> views, double[] prm, double fBase, bool fitK2, out bool hasOutliers)
+    {
+        hasOutliers = false;
+        int nGlobal = fitK2 ? 8 : 7;
+        int nViews = views.Count;
+        double sx = Math.Sqrt(prm[0] * prm[0] + prm[1] * prm[1]);
+        double sy = Math.Sqrt(prm[2] * prm[2] + prm[3] * prm[3]);
+        double fx = fBase;
+        double fy = sx > 1e-6 ? fBase * (sy / sx) : fBase;
+        double cx = prm[4], cy = prm[5], k1 = prm[6], k2 = fitK2 ? prm[7] : 0.0;
+
+        var residuals = new double[nViews][];
+        var allR = new List<double>();
+        for (int v = 0; v < nViews; v++)
+        {
+            var dv = views[v];
+            double tx = prm[nGlobal + 2 * v], ty = prm[nGlobal + 2 * v + 1];
+            var viewR = new double[dv.BoardPts.Length];
+            for (int i = 0; i < dv.BoardPts.Length; i++)
+            {
+                double uu = prm[0] * dv.BoardPts[i].X + prm[1] * dv.BoardPts[i].Y + tx;
+                double vu = prm[2] * dv.BoardPts[i].X + prm[3] * dv.BoardPts[i].Y + ty;
+                double xn = (uu - cx) / fx;
+                double yn = (vu - cy) / fy;
+                double r2 = xn * xn + yn * yn;
+                double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
+                double ex = cx + fx * xn * rad - dv.ImgPts[i].X;
+                double ey = cy + fy * yn * rad - dv.ImgPts[i].Y;
+                double r = Math.Sqrt(ex * ex + ey * ey);
+                viewR[i] = r;
+                allR.Add(r);
+            }
+            residuals[v] = viewR;
+        }
+
+        if (allR.Count == 0) return null;
+        allR.Sort();
+        double medianR = allR[allR.Count / 2];
+        double sigma = Math.Max(0.4, 1.4826 * medianR);
+        double huberCut = 2.5 * sigma;
+        double rejectCut = 5.0 * sigma;
+
+        var weights = new double[nViews][];
+        int activeViews = 0;
+        int activeCorners = 0;
+        for (int v = 0; v < nViews; v++)
+        {
+            var viewR = residuals[v];
+            var viewW = new double[viewR.Length];
+            int viewActive = 0;
+            for (int i = 0; i < viewR.Length; i++)
+            {
+                double r = viewR[i];
+                if (r <= huberCut)
+                {
+                    viewW[i] = 1.0;
+                    viewActive++;
+                }
+                else if (r <= rejectCut)
+                {
+                    viewW[i] = huberCut / r;
+                    hasOutliers = true;
+                    viewActive++;
+                }
+                else
+                {
+                    viewW[i] = 0.0;
+                    hasOutliers = true;
+                }
+            }
+            if (viewActive >= 2) activeViews++;
+            activeCorners += viewActive;
+            weights[v] = viewW;
+        }
+
+        if (activeViews < 6 || activeCorners * 2 < allR.Count)
+        {
+            hasOutliers = false;
+            return null;
+        }
+
+        return weights;
+    }
+
     private static (double[] Params, double Rmse, double Fx, double Fy, double MaxR2)? SolveCoplanarLM(
-        List<DetectedView> views, int imgW, int imgH, double fBase, double[] initParams, bool fitK2)
+        List<DetectedView> views, int imgW, int imgH, double fBase, double[] initParams, bool fitK2,
+        double[][]? cornerWeights = null)
     {
         int nGlobal = fitK2 ? 8 : 7;
         int nViews = views.Count;
@@ -655,12 +769,12 @@ public class CameraCalibrationEngine
             fy = sx > 1e-6 ? fB * (sy / sx) : fB;
         }
 
-        (double totalCost, double pixelCost, int nPts, double maxR2) EvalCost(double[] prm)
+        (double totalCost, double pixelCost, double wPts, double maxR2) EvalCost(double[] prm)
         {
             GetFxFy(prm, fBase, out double fx, out double fy);
             double cx = prm[4], cy = prm[5], k1 = prm[6], k2 = fitK2 ? prm[7] : 0.0;
             double pixCost = 0;
-            int pts = 0;
+            double wPts = 0;
             double mR2 = 0;
             for (int v = 0; v < nViews; v++)
             {
@@ -668,6 +782,8 @@ public class CameraCalibrationEngine
                 double tx = prm[nGlobal + 2 * v], ty = prm[nGlobal + 2 * v + 1];
                 for (int i = 0; i < dv.BoardPts.Length; i++)
                 {
+                    double w = cornerWeights != null ? cornerWeights[v][i] : 1.0;
+                    if (w <= 0) continue;
                     double uu = prm[0] * dv.BoardPts[i].X + prm[1] * dv.BoardPts[i].Y + tx;
                     double vu = prm[2] * dv.BoardPts[i].X + prm[3] * dv.BoardPts[i].Y + ty;
                     double xn = (uu - cx) / fx;
@@ -677,12 +793,12 @@ public class CameraCalibrationEngine
                     double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
                     double ex = cx + fx * xn * rad - dv.ImgPts[i].X;
                     double ey = cy + fy * yn * rad - dv.ImgPts[i].Y;
-                    pixCost += ex * ex + ey * ey;
-                    pts++;
+                    pixCost += w * (ex * ex + ey * ey);
+                    wPts += w;
                 }
             }
             double reg = ppRegWeight * ((cx - halfW) * (cx - halfW) + (cy - halfH) * (cy - halfH));
-            return (pixCost + reg, pixCost, pts, mR2);
+            return (pixCost + reg, pixCost, wPts, mR2);
         }
 
         double lambda = 1e-3;
@@ -732,6 +848,9 @@ public class CameraCalibrationEngine
 
                 for (int i = 0; i < dv.BoardPts.Length; i++)
                 {
+                    double w = cornerWeights != null ? cornerWeights[v][i] : 1.0;
+                    if (w <= 0) continue;
+
                     double bx = dv.BoardPts[i].X, by = dv.BoardPts[i].Y;
                     double uu = p[0] * bx + p[1] * by + tx;
                     double vu = p[2] * bx + p[3] * by + ty;
@@ -793,11 +912,11 @@ public class CameraCalibrationEngine
                     for (int a = 0; a < m; a++)
                     {
                         int ia = idx[a];
-                        Jtr[ia] += jx[a] * ex + jy[a] * ey;
+                        Jtr[ia] += w * (jx[a] * ex + jy[a] * ey);
                         for (int b = a; b < m; b++)
                         {
                             int ib = idx[b];
-                            double val = jx[a] * jx[b] + jy[a] * jy[b];
+                            double val = w * (jx[a] * jx[b] + jy[a] * jy[b]);
                             JtJ[ia * nParams + ib] += val;
                             if (a != b) JtJ[ib * nParams + ia] += val;
                         }
@@ -845,7 +964,7 @@ public class CameraCalibrationEngine
 
         var finalEval = EvalCost(p);
         GetFxFy(p, fBase, out double fxF, out double fyF);
-        double rmse = Math.Sqrt(finalEval.pixelCost / Math.Max(1, finalEval.nPts));
+        double rmse = Math.Sqrt(finalEval.pixelCost / Math.Max(1e-6, finalEval.wPts));
         if (double.IsNaN(rmse) || double.IsInfinity(rmse)) return null;
         return (p, rmse, fxF, fyF, finalEval.maxR2);
     }
@@ -1075,11 +1194,13 @@ public class CameraCalibrationEngine
         H[3] = fy * R[3] + cy * R[6]; H[4] = fy * R[4] + cy * R[7]; H[5] = fy * tvec[1] + cy * tvec[2];
         H[6] = R[6]; H[7] = R[7]; H[8] = tvec[2];
 
-        float cosR = MathF.Cos(boardWorldRotationDeg * MathF.PI / 180f);
-        float sinR = MathF.Sin(boardWorldRotationDeg * MathF.PI / 180f);
+        double boardH = BoardConfig.SquaresY * BoardConfig.SquareLengthMm;
+        double rad = boardWorldRotationDeg * Math.PI / 180.0;
+        double cosR = Math.Cos(rad);
+        double sinR = Math.Sin(rad);
         var Tw = new double[9];
-        Tw[0] = cosR; Tw[1] = -sinR; Tw[2] = (double)boardWorldX;
-        Tw[3] = sinR; Tw[4] = cosR;  Tw[5] = (double)boardWorldY;
+        Tw[0] = cosR; Tw[1] = sinR;  Tw[2] = (double)boardWorldX - sinR * boardH;
+        Tw[3] = sinR; Tw[4] = -cosR; Tw[5] = (double)boardWorldY + cosR * boardH;
         Tw[6] = 0;    Tw[7] = 0;     Tw[8] = 1;
 
         var invH = InvertMat3x3(H);
@@ -1153,8 +1274,8 @@ public class CameraCalibrationEngine
         float fovW = (float)(frameWidth * cameraHeightMm / fx);
         float fovH = (float)(frameHeight * cameraHeightMm / fy);
         float shiftX = (float)((frameWidth / 2.0 - cx) * cameraHeightMm / fx);
-        // Image +Y down maps to CNC +Y up in the flipped-camera convention.
-        float shiftY = (float)((frameHeight / 2.0 - cy) * cameraHeightMm / fy);
+        // Standard top-down camera: image +Y down maps to CNC -Y.
+        float shiftY = (float)((cy - frameHeight / 2.0) * cameraHeightMm / fy);
         return (fovW, fovH, shiftX, shiftY);
     }
 
@@ -1476,8 +1597,7 @@ public class CameraCalibrationEngine
     /// Computes the machine jog (mm) needed to bring the detected board center to the
     /// center of the camera view. Pixels are scaled to mm using the board's known
     /// physical size (works without calibrated intrinsics).
-    /// Convention: image X right = machine +X, image Y down = machine +Y
-    /// (the flipped-camera convention used by the emulator and the workspace scan).
+    /// Convention: standard top-down camera (image +X right = machine +X, image +Y down = machine -Y).
     /// </summary>
     public static (float dx, float dy) ComputeCenteringJog(
         DetectionResult detection, int imageWidth, int imageHeight, CharucoBoardConfig boardConfig)
@@ -1511,7 +1631,7 @@ public class CameraCalibrationEngine
         float boardCy = (minPxY + maxPxY) / 2f;
 
         float dx = (boardCx - imageWidth / 2f) * mppX;
-        float dy = (boardCy - imageHeight / 2f) * mppY; // image Y down = machine +Y
+        float dy = -(boardCy - imageHeight / 2f) * mppY; // standard top-down: image +Y down = machine -Y
         return (dx, dy);
     }
 
@@ -1529,9 +1649,10 @@ public class CameraCalibrationEngine
 
     /// <summary>
     /// Computes the head-mounted camera-to-laser offset from the board pose.
-    /// The camera center in the board frame is C_b = -R^T * tvec; board -> world is a
-    /// rotation by boardWorldRotationDeg plus translation to the board origin; the
-    /// offset is camera world position minus the machine head position.
+    /// The camera center in OpenCV's board frame (top-left origin, +Y down) is
+    /// C_b = -R^T * tvec; converting to bottom-left Y-up board coordinates
+    /// (lx = cbx, ly = boardHeightMm - cby), rotating by boardWorldRotationDeg, and
+    /// translating by (boardWorldX, boardWorldY) yields the camera world position.
     /// Note: OpenCV's board frame has its z axis pointing into the board, so a camera
     /// above the board has a negative z; OffsetZ is the perpendicular distance above
     /// the board plane (|C_b.z|), which also makes it immune to the solvePnP
@@ -1540,7 +1661,7 @@ public class CameraCalibrationEngine
     public static (float offsetX, float offsetY, float offsetZ) ComputeHeadMountedOffset(
         double[] rvec, double[] tvec,
         float boardWorldX, float boardWorldY, float boardWorldRotationDeg,
-        float machineX, float machineY)
+        float machineX, float machineY, float boardHeightMm)
     {
         double[] R = RodriguesToMatrix(rvec);
 
@@ -1549,10 +1670,12 @@ public class CameraCalibrationEngine
         double cby = -(R[1] * t0 + R[4] * t1 + R[7] * t2);
         double cbz = -(R[2] * t0 + R[5] * t1 + R[8] * t2);
 
+        double lx = cbx;
+        double ly = boardHeightMm - cby;
         double rad = boardWorldRotationDeg * Math.PI / 180.0;
         double cosR = Math.Cos(rad), sinR = Math.Sin(rad);
-        double camWorldX = cosR * cbx - sinR * cby + boardWorldX;
-        double camWorldY = sinR * cbx + cosR * cby + boardWorldY;
+        double camWorldX = cosR * lx - sinR * ly + boardWorldX;
+        double camWorldY = sinR * lx + cosR * ly + boardWorldY;
 
         return ((float)(camWorldX - machineX), (float)(camWorldY - machineY), (float)Math.Abs(cbz));
     }

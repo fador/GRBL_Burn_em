@@ -75,7 +75,7 @@ public class CenterOnBoardTests
     public void ComputeCenteringJog_OffCenterBoard_ReturnsCorrectDelta()
     {
         // Same physical board, shifted 30px right and 30px down in the image.
-        // mm/px = 60mm/60px = 1 -> jog (+30, +30) with image Y down = machine +Y.
+        // mm/px = 60mm/60px = 1 -> jog (+30, -30) with standard top-down camera (image Y down = machine -Y).
         var pixels = new[]
         {
             new PointF(320, 220), new PointF(380, 220),
@@ -85,7 +85,7 @@ public class CenterOnBoardTests
 
         var (dx, dy) = CameraCalibrationEngine.ComputeCenteringJog(det, 640, 480, AppConfig(5, 100f));
         Assert.Equal(30f, dx, 2);
-        Assert.Equal(30f, dy, 2);
+        Assert.Equal(-30f, dy, 2);
     }
 
     [Fact]

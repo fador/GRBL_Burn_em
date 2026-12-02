@@ -156,15 +156,21 @@ public class EmulatorCalibrationIntegrationTests
         Assert.True(Dist(center, new PointF(110, 110)) < 5,
             $"camera center: got ({center.X:F1},{center.Y:F1}), expected (110,110)");
 
-        // The board origin corner must map to its world position (50,50).
+        // The board top-left corner (0, 0) in OpenCV board coords maps to CNC (50, 170),
+        // while its bottom-left corner (0, 120) maps to CNC (50, 50).
         var originImg = CameraCalibrationEngine.ProjectBoardPoint(
             0, 0, result.Value.rvec!, result.Value.tvec!, EmulatorIntrinsics);
         var origin = ApplyHomography(result.Value.homography!, originImg.X, originImg.Y);
-        Assert.True(Dist(origin, new PointF(50, 50)) < 5,
-            $"board origin: got ({origin.X:F1},{origin.Y:F1}), expected (50,50)");
+        Assert.True(Dist(origin, new PointF(50, 170)) < 5,
+            $"board top-left: got ({origin.X:F1},{origin.Y:F1}), expected (50,170)");
 
-        // A world point (board corner 100,100 mm in board coords) maps back to its
-        // image position: world -> image round trip through the inverse homography.
+        var bottomLeftImg = CameraCalibrationEngine.ProjectBoardPoint(
+            0, 120, result.Value.rvec!, result.Value.tvec!, EmulatorIntrinsics);
+        var bottomLeft = ApplyHomography(result.Value.homography!, bottomLeftImg.X, bottomLeftImg.Y);
+        Assert.True(Dist(bottomLeft, new PointF(50, 50)) < 5,
+            $"board bottom-left: got ({bottomLeft.X:F1},{bottomLeft.Y:F1}), expected (50,50)");
+
+        // A world point (150, 150) maps through the inverse homography back to image coords and round-trips.
         var cornerImg = ApplyInverseHomography(result.Value.homography!, 150, 150);
         var cornerWorld = ApplyHomography(result.Value.homography!, cornerImg.X, cornerImg.Y);
         Assert.True(Dist(cornerWorld, new PointF(150, 150)) < 5,
@@ -178,7 +184,7 @@ public class EmulatorCalibrationIntegrationTests
     [Fact]
     public void HeadMountedOffset_EmulatorFrame_RecoversConfiguredCameraOffset()
     {
-        // Board origin at (60,60). Head at (70,100) -> camera at (120,100).
+        // Board bottom-left at (60,60), size 120. Head at (70,100) -> camera at (120,100).
         using var bed = CreateBed(60, 60);
         using var frame = CaptureFrame(bed, 70, 100);
         using var mat = CameraCalibrationEngine.BitmapToMat(frame);
@@ -188,7 +194,7 @@ public class EmulatorCalibrationIntegrationTests
         Assert.NotNull(pose);
 
         var (ox, oy, oz) = CameraCalibrationEngine.ComputeHeadMountedOffset(
-            pose.Value.rvec, pose.Value.tvec, 60, 60, 0, machineX: 70, machineY: 100);
+            pose.Value.rvec, pose.Value.tvec, 60, 60, 0, machineX: 70, machineY: 100, boardHeightMm: 120f);
 
         Assert.True(Math.Abs(ox - 50) < 4, $"offsetX: got {ox:F1}, expected 50");
         Assert.True(Math.Abs(oy - 0) < 4, $"offsetY: got {oy:F1}, expected 0");
@@ -208,7 +214,7 @@ public class EmulatorCalibrationIntegrationTests
         Assert.NotNull(pose);
 
         var (ox, oy, oz) = CameraCalibrationEngine.ComputeHeadMountedOffset(
-            pose.Value.rvec, pose.Value.tvec, 60, 60, 0, machineX: 90, machineY: 120);
+            pose.Value.rvec, pose.Value.tvec, 60, 60, 0, machineX: 90, machineY: 120, boardHeightMm: 120f);
 
         Assert.True(Math.Abs(ox - 50) < 4, $"offsetX: got {ox:F1}, expected 50");
         Assert.True(Math.Abs(oy - 0) < 4, $"offsetY: got {oy:F1}, expected 0");

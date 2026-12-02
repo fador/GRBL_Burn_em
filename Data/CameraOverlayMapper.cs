@@ -78,15 +78,8 @@ public static class CameraOverlayMapper
             }
             using var _ = undistortedMat;
 
-            // World -> image is the inverse homography. Compose it with the world -> pixel
-            // mapping: px = (wx - minX)*s, py = (maxY - wy)*s (image y points down).
-            using var h = MatFromArray(homography, 3, 3);
-            using var hInv = new Mat();
-            CvInvoke.Invert(h, hInv, DecompMethod.LU);
-
-            double[] hInvArr = new double[9];
-            Marshal.Copy(hInv.DataPointer, hInvArr, 0, 9);
-
+            // Forward warp M = S * H maps source image pixels -> world (via H) -> rectified pixels (via S).
+            // S maps world (wx, wy) to pixel px = (wx - minX)*s, py = (maxY - wy)*s (top-down).
             double s = pxPerMm;
             double[] sMat =
             {
@@ -95,14 +88,13 @@ public static class CameraOverlayMapper
                 0, 0, 1
             };
 
-            // M = S * H_inv
             var m = new double[9];
             for (int i = 0; i < 3; i++)
                 for (int j = 0; j < 3; j++)
                 {
                     double sum = 0;
                     for (int k = 0; k < 3; k++)
-                        sum += sMat[i * 3 + k] * hInvArr[k * 3 + j];
+                        sum += sMat[i * 3 + k] * homography[k * 3 + j];
                     m[i * 3 + j] = sum;
                 }
 

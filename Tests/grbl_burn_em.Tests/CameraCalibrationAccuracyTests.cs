@@ -413,16 +413,18 @@ public class CameraCalibrationAccuracyTests
         Assert.True(pose.Value.tvec[2] > 0, $"camera must be in front of the board (tz={pose.Value.tvec[2]:F1})");
 
         // Homography round-trip: image -> world must map the projected board corners back
-        // to their true board coordinates (board placed at world origin, no rotation).
+        // to their CNC world coordinates (bottom-left at (0, 0), Y-up, no rotation).
         var H_img2world = engine.ComputeWorkAreaHomography(view, intrinsics, 0, 0, 0);
         Assert.NotNull(H_img2world);
+        float boardH = config.SquaresY * L;
         for (int i = 0; i < 4; i++)
         {
             var w = ApplyHomography(H_img2world, imgPts[i].X, imgPts[i].Y);
+            double expectedY = boardH - boardCorners[i].Y;
             Assert.True(Math.Abs(w.X - boardCorners[i].X) < 3.0,
                 $"corner {i}: world X {w.X:F1} vs {boardCorners[i].X:F1}");
-            Assert.True(Math.Abs(w.Y - boardCorners[i].Y) < 3.0,
-                $"corner {i}: world Y {w.Y:F1} vs {boardCorners[i].Y:F1}");
+            Assert.True(Math.Abs(w.Y - expectedY) < 3.0,
+                $"corner {i}: world Y {w.Y:F1} vs {expectedY:F1}");
         }
     }
 

@@ -90,10 +90,11 @@ namespace grbl_burn_em.Controls
                  {
                      try
                      {
+                         // Top-down image: row 0 maps to world +Y (bounds.Bottom), bottom row to bounds.Y.
                          PointF[] destPoints = {
-                             new PointF(bounds.X, bounds.Y),
-                             new PointF(bounds.X + bounds.Width, bounds.Y),
-                             new PointF(bounds.X, bounds.Y + bounds.Height)
+                             new PointF(bounds.X, bounds.Y + bounds.Height),
+                             new PointF(bounds.X + bounds.Width, bounds.Y + bounds.Height),
+                             new PointF(bounds.X, bounds.Y)
                          };
                          g.DrawImage(composite, destPoints,
                              new RectangleF(0, 0, composite.Width, composite.Height),
@@ -113,15 +114,14 @@ namespace grbl_burn_em.Controls
                          {
                              // Frame.WorldX/Y is Center of Camera
                              // Frame.Width/Height is FOV size
-                             // The camera frame is flipped (image up = machine -Y):
-                             // the frame's top row maps to the world's -Y side.
+                             // Top-down camera image: frame top row maps to world +Y, bottom row to world -Y.
                              float x = frame.WorldX - frame.Width / 2;
                              float y = frame.WorldY - frame.Height / 2;
 
                              PointF[] destPoints = {
-                                 new PointF(x, y),                 // frame top (World -Y side)
-                                 new PointF(x + frame.Width, y),   // UR
-                                 new PointF(x, y + frame.Height)   // frame bottom (World +Y side)
+                                 new PointF(x, y + frame.Height),                 // frame top (World +Y side)
+                                 new PointF(x + frame.Width, y + frame.Height),   // UR
+                                 new PointF(x, y)                                 // frame bottom (World -Y side)
                              };
 
                              g.DrawImage(frame.Image, destPoints,
@@ -170,16 +170,16 @@ namespace grbl_burn_em.Controls
                  }
                  else
                  {
-                     // Manual / legacy mode: frame top row maps to world -Y side.
+                     // Standard top-down mode: frame top row maps to world +Y (y + h), bottom row to world y.
                      float x = OverlayImageSize.Width > 0 ? OverlayImagePosition.X : config.CameraOverlayX;
                      float y = OverlayImageSize.Width > 0 ? OverlayImagePosition.Y : config.CameraOverlayY;
                      float w = OverlayImageSize.Width > 0 ? OverlayImageSize.Width : config.CameraOverlayWidth;
                      float h = OverlayImageSize.Height > 0 ? OverlayImageSize.Height : config.CameraOverlayHeight;
                      destPoints = new[]
                      {
-                         new PointF(x, y),         // frame top
-                         new PointF(x + w, y),     // UR
-                         new PointF(x, y + h)      // frame bottom (World +Y side)
+                         new PointF(x, y + h),     // frame top (World +Y side)
+                         new PointF(x + w, y + h), // UR
+                         new PointF(x, y)          // frame bottom (World -Y side)
                      };
                  }
                  

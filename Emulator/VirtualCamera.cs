@@ -89,11 +89,6 @@ public class VirtualCamera
             g.DrawEllipse(pen, cx - 5, cy - 5, 10, 10);
         }
 
-        // The camera is mounted "upside down" (image up = machine -Y). This mirrors the
-        // frame so the ChArUco board content appears unmirrored, keeping ArUco markers
-        // detectable while the board's axes stay aligned with the machine axes.
-        frame.RotateFlip(RotateFlipType.RotateNoneFlipY);
-
         return frame;
     }
 
@@ -116,8 +111,7 @@ public class VirtualCamera
         var valid = new byte[n];
 
         double cx = w / 2.0;
-        double cyPost = h / 2.0;
-        double cyPre = (h - 1) - cyPost;
+        double cy = h / 2.0;
         double normX = Math.Max(w, h);
         double normY = (fovH > 0 && fovW > 0)
             ? normX * ((double)fovW * h) / ((double)w * fovH)
@@ -125,7 +119,7 @@ public class VirtualCamera
 
         for (int y = 0; y < h; y++)
         {
-            double yd = (y - cyPre) / normY;
+            double yd = (y - cy) / normY;
             int rowOff = y * w;
             for (int x = 0; x < w; x++)
             {
@@ -136,7 +130,7 @@ public class VirtualCamera
                 if (rd < 1e-12)
                 {
                     mapX[idx] = (float)cx;
-                    mapY[idx] = (float)cyPre;
+                    mapY[idx] = (float)cy;
                     valid[idx] = 1;
                     continue;
                 }
@@ -175,7 +169,7 @@ public class VirtualCamera
                 {
                     double scale = ru / rd;
                     mapX[idx] = (float)(cx + xd * scale * normX);
-                    mapY[idx] = (float)(cyPre + yd * scale * normY);
+                    mapY[idx] = (float)(cy + yd * scale * normY);
                     valid[idx] = 1;
                 }
             }

@@ -405,13 +405,13 @@ public class CalibrationUxTests
             {
                 int x0 = Math.Max(0, (int)Math.Floor((tx - 15f) / workW * composite.Width));
                 int x1 = Math.Min(composite.Width - 1, (int)Math.Ceiling((tx + 15f) / workW * composite.Width));
-                int y0 = Math.Max(0, (int)Math.Floor((ty - 15f) / workH * composite.Height));
-                int y1 = Math.Min(composite.Height - 1, (int)Math.Ceiling((ty + 15f) / workH * composite.Height));
+                int y0 = Math.Max(0, (int)Math.Floor((workH - (ty + 15f)) / workH * composite.Height));
+                int y1 = Math.Min(composite.Height - 1, (int)Math.Ceiling((workH - (ty - 15f)) / workH * composite.Height));
                 double sx = 0, sy = 0;
                 int cnt = 0;
                 for (int my = y0; my <= y1; my++)
                 {
-                    float wy = (my + 0.5f) / composite.Height * workH;
+                    float wy = workH - (my + 0.5f) / composite.Height * workH;
                     for (int mx = x0; mx <= x1; mx++)
                     {
                         Color c = composite.GetPixel(mx, my);
@@ -712,13 +712,13 @@ public class CalibrationUxTests
             {
                 int x0 = Math.Max(0, (int)Math.Floor((tx - 15f) / workW * composite.Width));
                 int x1 = Math.Min(composite.Width - 1, (int)Math.Ceiling((tx + 15f) / workW * composite.Width));
-                int y0 = Math.Max(0, (int)Math.Floor((ty - 15f) / workH * composite.Height));
-                int y1 = Math.Min(composite.Height - 1, (int)Math.Ceiling((ty + 15f) / workH * composite.Height));
+                int y0 = Math.Max(0, (int)Math.Floor((workH - (ty + 15f)) / workH * composite.Height));
+                int y1 = Math.Min(composite.Height - 1, (int)Math.Ceiling((workH - (ty - 15f)) / workH * composite.Height));
                 double sx = 0, sy = 0;
                 int cnt = 0;
                 for (int my = y0; my <= y1; my++)
                 {
-                    float wy = (my + 0.5f) / composite.Height * workH;
+                    float wy = workH - (my + 0.5f) / composite.Height * workH;
                     for (int mx = x0; mx <= x1; mx++)
                     {
                         Color c = composite.GetPixel(mx, my);

@@ -12,14 +12,13 @@ GRBL Burn'Em supports two camera setups: **stationary** (fixed above the work ar
 6. **Start Camera**, select "Network Camera (Emulator)"
 7. Follow the calibration steps below
 
-The emulator's **Board X/Y** is the **board origin** (outer top-left corner of the
-board): the board extends from (Board X, Board Y) toward +X/+Y, matching the
-registration convention. The board is drawn with its axes aligned to the machine axes.
+The emulator's **Board X/Y** is the **bottom-left corner** of the board squares: the
+board is drawn right-side up and unmirrored, extending from `(Board X, Board Y)` toward
+`+X/+Y` (matching CNC world coordinates and the registration convention).
 
-The emulated camera is mounted with the image vertically flipped (image up = machine
--Y, like a physically rotated overhead camera). This keeps the printed markers
-undistorted in the feed — ArUco markers are not mirror-symmetric, so the board must
-never be rendered mirrored.
+The camera feed uses the standard top-down orientation (image top = machine `+Y`, image
+bottom = machine `-Y`, image right = machine `+X`), matching physical overhead USB
+webcams as well as live calibration previews, the scan mosaic, and the workbench canvas.
 
 **Hint:** after connecting, jog the machine so the ChArUco board is roughly centered
 in the camera view (use the jog controls in the emulator or the "Go to" box in the

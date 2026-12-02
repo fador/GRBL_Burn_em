@@ -53,7 +53,8 @@ public class ScanMosaicBuilder
     /// <summary>
     /// Accumulates a 32bpp ARGB scan frame whose world footprint is centered at
     /// (worldCenterX, worldCenterY) with size (worldWidth, worldHeight) mm.
-    /// Frame row 0 maps to the world -Y edge; row (H-1) maps to the world +Y edge.
+    /// Standard top-down orientation: frame row 0 maps to the world +Y edge (fy1);
+    /// row (H-1) maps to the world -Y edge (fy0); mosaic row 0 maps to Bounds.Bottom (+Y).
     /// </summary>
     public void AddFrame(Bitmap argbFrame, float worldCenterX, float worldCenterY, float worldWidth, float worldHeight)
     {
@@ -78,8 +79,8 @@ public class ScanMosaicBuilder
 
         int mx0 = Math.Max(0, (int)Math.Floor((interMinX - Bounds.X) / Bounds.Width * Width));
         int mx1 = Math.Min(Width - 1, (int)Math.Ceiling((interMaxX - Bounds.X) / Bounds.Width * Width));
-        int my0 = Math.Max(0, (int)Math.Floor((interMinY - Bounds.Y) / Bounds.Height * Height));
-        int my1 = Math.Min(Height - 1, (int)Math.Ceiling((interMaxY - Bounds.Y) / Bounds.Height * Height));
+        int my0 = Math.Max(0, (int)Math.Floor((Bounds.Bottom - interMaxY) / Bounds.Height * Height));
+        int my1 = Math.Min(Height - 1, (int)Math.Ceiling((Bounds.Bottom - interMinY) / Bounds.Height * Height));
 
         byte[] srcBytes = ExtractArgbBytes(argbFrame, fw, fh);
 
@@ -90,8 +91,8 @@ public class ScanMosaicBuilder
 
         for (int my = my0; my <= my1; my++)
         {
-            float worldY = Bounds.Y + (my + 0.5f) * invMosaicH;
-            float v = (worldY - fy0) * framePxPerMmY - 0.5f;
+            float worldY = Bounds.Bottom - (my + 0.5f) * invMosaicH;
+            float v = (fy1 - worldY) * framePxPerMmY - 0.5f;
             if (v < -0.5f || v > fh - 0.5f) continue;
 
             float vc = Math.Clamp(v, 0f, fh - 1f);

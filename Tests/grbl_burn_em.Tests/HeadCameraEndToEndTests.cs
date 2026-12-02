@@ -160,7 +160,7 @@ public class HeadCameraEndToEndTests
                 var pose = engine.SolveCameraPose(offsetMat, scaled);
                 Assert.NotNull(pose);
                 offset = CameraCalibrationEngine.ComputeHeadMountedOffset(
-                    pose!.Value.rvec, pose.Value.tvec, 50f, 50f, 0f, machineX: 70f, machineY: 130f);
+                    pose!.Value.rvec, pose.Value.tvec, 50f, 50f, 0f, machineX: 70f, machineY: 130f, boardHeightMm: 120f);
             }
 
             Assert.InRange(offset.offX, 46f, 54f);
@@ -206,9 +206,9 @@ public class HeadCameraEndToEndTests
 
                     PointF[] destPoints =
                     {
-                        new PointF(x, y),
-                        new PointF(x + fovW, y),
-                        new PointF(x, y + fovH)
+                        new PointF(x, y + fovH),
+                        new PointF(x + fovW, y + fovH),
+                        new PointF(x, y)
                     };
                     g.DrawImage(scanFrame, destPoints,
                         new RectangleF(0, 0, scanFrame.Width, scanFrame.Height),
@@ -242,10 +242,10 @@ public class HeadCameraEndToEndTests
     }
 
     [Fact]
-    public void ComputeScanGeometry_ShiftY_MatchesFlippedCameraConvention()
+    public void ComputeScanGeometry_ShiftY_MatchesTopDownCameraConvention()
     {
-        // Principal point below center (cy = 500 > 480) -> optical center is in the +Y half
-        // of the flipped image -> frame center shifts toward -Y (negative shiftY).
+        // Principal point below center (cy = 500 > 480): in top-down orientation (image +Y = CNC -Y),
+        // image center is above the optical axis (+Y in CNC), so shiftY is +2.5 mm.
         var intrinsics = new CameraIntrinsics
         {
             CameraMatrix = new[] { 800.0, 0, 700, 0, 800.0, 500, 0, 0, 1 },
@@ -256,7 +256,7 @@ public class HeadCameraEndToEndTests
 
         var geom = CameraCalibrationEngine.ComputeScanGeometry(intrinsics, 100f, 1280, 960);
         Assert.Equal(-7.5f, geom.shiftX, 2);
-        Assert.Equal(-2.5f, geom.shiftY, 2);
+        Assert.Equal(2.5f, geom.shiftY, 2);
     }
 
     [Theory]
@@ -350,7 +350,7 @@ public class HeadCameraEndToEndTests
                 var pose = engine.SolveCameraPose(offsetMat, scaled);
                 Assert.NotNull(pose);
                 offset = CameraCalibrationEngine.ComputeHeadMountedOffset(
-                    pose!.Value.rvec, pose.Value.tvec, 50f, 50f, 0f, machineX: 70f, machineY: 130f);
+                    pose!.Value.rvec, pose.Value.tvec, 50f, 50f, 0f, machineX: 70f, machineY: 130f, boardHeightMm: 120f);
             }
 
             // 3. Scan geometry + valid FOV scale (handles pincushion shrinking without gaps).
@@ -382,18 +382,18 @@ public class HeadCameraEndToEndTests
             using var composite = mosaic.RenderBitmap();
 
             // Helper: map CNC world (wx, wy) <-> mosaic pixel (mx, my)
-            // Note: mosaic row my=0 maps to bounds.Y (world -Y), my=H-1 maps to bounds.Bottom (world +Y).
+            // Standard top-down orientation: mosaic row my=0 maps to bounds.Bottom (+Y), my=H-1 maps to bounds.Y (-Y).
             PointF? FindColorCentroidWorld(RectangleF box, Func<Color, bool> pred)
             {
                 int x0 = Math.Max(0, (int)Math.Floor((box.Left - bounds.X) / bounds.Width * composite.Width));
                 int x1 = Math.Min(composite.Width - 1, (int)Math.Ceiling((box.Right - bounds.X) / bounds.Width * composite.Width));
-                int y0 = Math.Max(0, (int)Math.Floor((box.Top - bounds.Y) / bounds.Height * composite.Height));
-                int y1 = Math.Min(composite.Height - 1, (int)Math.Ceiling((box.Bottom - bounds.Y) / bounds.Height * composite.Height));
+                int y0 = Math.Max(0, (int)Math.Floor((bounds.Bottom - box.Bottom) / bounds.Height * composite.Height));
+                int y1 = Math.Min(composite.Height - 1, (int)Math.Ceiling((bounds.Bottom - box.Top) / bounds.Height * composite.Height));
                 double sx = 0, sy = 0;
                 int cnt = 0;
                 for (int my = y0; my <= y1; my++)
                 {
-                    float wy = bounds.Y + (my + 0.5f) / composite.Height * bounds.Height;
+                    float wy = bounds.Bottom - (my + 0.5f) / composite.Height * bounds.Height;
                     for (int mx = x0; mx <= x1; mx++)
                     {
                         Color c = composite.GetPixel(mx, my);
@@ -443,7 +443,7 @@ public class HeadCameraEndToEndTests
                 for (float wx = 10f; wx <= 390f; wx += 20f)
                 {
                     int mx = Math.Clamp((int)(wx / WorkAreaW * composite.Width), 0, composite.Width - 1);
-                    int my = Math.Clamp((int)(wy / WorkAreaH * composite.Height), 0, composite.Height - 1);
+                    int my = Math.Clamp((int)((WorkAreaH - wy) / WorkAreaH * composite.Height), 0, composite.Height - 1);
                     Assert.Equal(255, composite.GetPixel(mx, my).A);
                 }
             }
@@ -452,7 +452,7 @@ public class HeadCameraEndToEndTests
             foreach (var (bx, by) in new[] { (300f, 300f), (300f, 350f), (350f, 300f) })
             {
                 int mx = (int)(bx / WorkAreaW * composite.Width);
-                int my = (int)(by / WorkAreaH * composite.Height);
+                int my = (int)((WorkAreaH - by) / WorkAreaH * composite.Height);
                 Color c = composite.GetPixel(mx, my);
                 Assert.True(c.R > 220 && c.G > 220 && c.B > 200,
                     $"k1={k1} seam/background artifact at ({bx},{by}): RGB=({c.R},{c.G},{c.B})");
@@ -501,6 +501,176 @@ public class HeadCameraEndToEndTests
         finally
         {
             EmulatorLogic.Instance.BurnMark -= OnBurn;
+        }
+    }
+
+    [Fact]
+    public void Orientation_AsymmetricBedFeatures_AreRightSideUpAcrossAllViews()
+    {
+        var cam = VirtualCamera.Instance;
+        float origOx = cam.OffsetX, origOy = cam.OffsetY, origOz = cam.OffsetZ;
+        float origFovW = cam.FovWidth, origFovH = cam.FovHeight;
+        int origRx = cam.ResX, origRy = cam.ResY;
+        bool origDist = cam.SimulateDistortion;
+        float origK1 = cam.DistortionK1, origK2 = cam.DistortionK2;
+        bool origCross = cam.DrawCrosshair;
+        float origNoise = cam.NoiseLevel;
+        float origX = EmulatorLogic.Instance.X, origY = EmulatorLogic.Instance.Y;
+
+        try
+        {
+            const float fovW = 200f, fovH = 150f;
+            cam.OffsetX = 50f;
+            cam.OffsetY = 0f;
+            cam.OffsetZ = 100f;
+            cam.FovWidth = fovW;
+            cam.FovHeight = fovH;
+            cam.ResX = 1280;
+            cam.ResY = 960;
+            cam.SimulateDistortion = false;
+            cam.DistortionK1 = 0f;
+            cam.DistortionK2 = 0f;
+            cam.DrawCrosshair = false;
+            cam.NoiseLevel = 0f;
+
+            // Bed with ChArUco board at (50, 50) -> [50..170] x [50..170],
+            // RED square at top-left (35, 165), BLUE square at bottom-right (185, 55).
+            using var bed = new Bitmap((int)(WorkAreaW * BedScale), (int)(WorkAreaH * BedScale));
+            using (var g = Graphics.FromImage(bed)) g.Clear(Color.Beige);
+
+            EmulatorBoardRenderer.DrawBoard(bed, BedScale, 50f, 50f, 5, 120f,
+                new Dictionary(Dictionary.PredefinedDictionaryName.Dict4X4_50));
+            DrawRedTarget(bed, 35f, 165f, 14f);
+            var blueTl = EmulatorBoardRenderer.CncToBedPixel(
+                new PointF(185f - 7f, 55f + 7f), BedScale, bed.Height);
+            using (var g = Graphics.FromImage(bed))
+            using (var blueBrush = new SolidBrush(Color.FromArgb(255, 0, 60, 230)))
+                g.FillRectangle(blueBrush, blueTl.X, blueTl.Y, 14f * BedScale, 14f * BedScale);
+
+            var engine = new CameraCalibrationEngine(AppBoardConfig());
+
+            // 1. Direct bed bitmap detects the unmirrored ChArUco board.
+            using (var bedMat = CameraCalibrationEngine.BitmapToMat(bed))
+            using (var bedDet = engine.DetectBoard(bedMat))
+            {
+                Assert.True(bedDet.Detected, "ChArUco board must be unmirrored and detectable on bed bitmap");
+            }
+
+            // Capture frame centered on (110, 110) -> covers X:[10..210], Y:[35..185].
+            EmulatorLogic.Instance.X = 60f;
+            EmulatorLogic.Instance.Y = 110f;
+            using var raw = cam.Capture(bed, BedScale);
+            using var rawMat = CameraCalibrationEngine.BitmapToMat(raw);
+
+            // 2. Raw VirtualCamera feed (shown in LensCalibrationForm, OffsetCalibrationForm, CameraRegistrationForm):
+            // RED (35, 165) must appear in the top-left quadrant; BLUE (185, 55) in the bottom-right quadrant.
+            bool IsRed(Color c) => c.R > 170 && c.G < 80 && c.B < 80;
+            bool IsBlue(Color c) => c.B > 170 && c.R < 80;
+            PointF? FindBitmapColorCentroid(Bitmap bmp, Func<Color, bool> pred, int minAlpha = 0)
+            {
+                double sx = 0, sy = 0;
+                int cnt = 0;
+                for (int y = 0; y < bmp.Height; y++)
+                    for (int x = 0; x < bmp.Width; x++)
+                    {
+                        Color c = bmp.GetPixel(x, y);
+                        if (c.A >= minAlpha && pred(c))
+                        {
+                            sx += x; sy += y; cnt++;
+                        }
+                    }
+                return cnt > 0 ? new PointF((float)(sx / cnt), (float)(sy / cnt)) : null;
+            }
+
+            var rawRed = FindBitmapColorCentroid(raw, IsRed);
+            var rawBlue = FindBitmapColorCentroid(raw, IsBlue);
+            Assert.NotNull(rawRed);
+            Assert.NotNull(rawBlue);
+            Assert.True(rawRed!.Value.X < raw.Width / 2f && rawRed.Value.Y < raw.Height / 2f,
+                $"Raw feed RED should be top-left, got {rawRed}");
+            Assert.True(rawBlue!.Value.X > raw.Width / 2f && rawBlue.Value.Y > raw.Height / 2f,
+                $"Raw feed BLUE should be bottom-right, got {rawBlue}");
+
+            // 3. ScanMosaicBuilder (row 0 = top +Y): RED above & left of BLUE at world (35,165) and (185,55).
+            var bounds = new RectangleF(0f, 0f, WorkAreaW, WorkAreaH);
+            var mosaic = new ScanMosaicBuilder(bounds, pixelsPerMm: 2f);
+            using (var scanFrame = CameraCalibrationEngine.CreateScanFrame(raw, null, featherFraction: 0f))
+            {
+                mosaic.AddFrame(scanFrame, 110f, 110f, fovW, fovH);
+            }
+            using var composite = mosaic.RenderBitmap();
+            var mosRed = FindBitmapColorCentroid(composite, IsRed, 128);
+            var mosBlue = FindBitmapColorCentroid(composite, IsBlue, 128);
+            Assert.NotNull(mosRed);
+            Assert.NotNull(mosBlue);
+            Assert.True(mosRed!.Value.Y < mosBlue!.Value.Y && mosRed.Value.X < mosBlue.Value.X,
+                $"Mosaic RED should be top-left of BLUE: red={mosRed}, blue={mosBlue}");
+            float mosRedWx = bounds.X + (mosRed.Value.X + 0.5f) / composite.Width * bounds.Width;
+            float mosRedWy = bounds.Bottom - (mosRed.Value.Y + 0.5f) / composite.Height * bounds.Height;
+            Assert.InRange(mosRedWx, 32f, 38f);
+            Assert.InRange(mosRedWy, 162f, 168f);
+
+            // 4. CameraOverlayMapper.TryCreateRectifiedOverlay: RED above & left of BLUE.
+            double fx = 1280.0 * 100.0 / fovW;
+            double fy = 960.0 * 100.0 / fovH;
+            var intr = new CameraIntrinsics
+            {
+                CameraMatrix = new[] { fx, 0, 640.0, 0, fy, 480.0, 0, 0, 1.0 },
+                DistCoeffs = new double[5],
+                CalibratedImageWidth = 1280,
+                CalibratedImageHeight = 960
+            };
+            var homography = engine.ComputeWorkAreaHomography(rawMat, intr, 50f, 50f, 0f);
+            Assert.NotNull(homography);
+            Assert.True(CameraOverlayMapper.TryCreateRectifiedOverlay(
+                raw, homography!, out var rectified, out _, out _, intr));
+            using (rectified)
+            {
+                var recRed = FindBitmapColorCentroid(rectified, IsRed);
+                var recBlue = FindBitmapColorCentroid(rectified, IsBlue);
+                Assert.NotNull(recRed);
+                Assert.NotNull(recBlue);
+                Assert.True(recRed!.Value.Y < recBlue!.Value.Y && recRed.Value.X < recBlue.Value.X,
+                    $"Rectified overlay RED should be top-left of BLUE: red={recRed}, blue={recBlue}");
+            }
+
+            // 5. Simulated WorkbenchControl Y-up canvas using DrawCameraBackground destPoints:
+            // RED (top +Y) renders ABOVE (smaller screen Y) and LEFT of BLUE on screen.
+            using var canvas = new Bitmap(500, 400);
+            using (var g = Graphics.FromImage(canvas))
+            {
+                g.Clear(Color.White);
+                g.TranslateTransform(250f, 200f);
+                g.ScaleTransform(2f, -2f);
+                g.TranslateTransform(-110f, -110f);
+                PointF[] destPoints =
+                {
+                    new PointF(bounds.X, bounds.Y + bounds.Height),
+                    new PointF(bounds.X + bounds.Width, bounds.Y + bounds.Height),
+                    new PointF(bounds.X, bounds.Y)
+                };
+                g.DrawImage(composite, destPoints,
+                    new RectangleF(0, 0, composite.Width, composite.Height),
+                    GraphicsUnit.Pixel);
+            }
+            var wbRed = FindBitmapColorCentroid(canvas, IsRed);
+            var wbBlue = FindBitmapColorCentroid(canvas, IsBlue);
+            Assert.NotNull(wbRed);
+            Assert.NotNull(wbBlue);
+            Assert.True(wbRed!.Value.Y < wbBlue!.Value.Y && wbRed.Value.X < wbBlue.Value.X,
+                $"Workbench canvas RED should be top-left of BLUE: red={wbRed}, blue={wbBlue}");
+        }
+        finally
+        {
+            cam.OffsetX = origOx; cam.OffsetY = origOy; cam.OffsetZ = origOz;
+            cam.FovWidth = origFovW; cam.FovHeight = origFovH;
+            cam.ResX = origRx; cam.ResY = origRy;
+            cam.SimulateDistortion = origDist;
+            cam.DistortionK1 = origK1; cam.DistortionK2 = origK2;
+            cam.DrawCrosshair = origCross;
+            cam.NoiseLevel = origNoise;
+            EmulatorLogic.Instance.X = origX;
+            EmulatorLogic.Instance.Y = origY;
         }
     }
 }

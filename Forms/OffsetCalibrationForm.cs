@@ -625,8 +625,9 @@ public partial class OffsetCalibrationForm : Form
                 machineX = pos.X; machineY = pos.Y;
             }
 
+            float boardHeightMm = boardConfig.SquaresY * boardConfig.SquareLengthMm;
             var (ox, oy, oz) = CameraCalibrationEngine.ComputeHeadMountedOffset(
-                rvec, tvec, boardWx, boardWy, boardRotDeg, machineX, machineY);
+                rvec, tvec, boardWx, boardWy, boardRotDeg, machineX, machineY, boardHeightMm);
 
             _manualMeasuring = false;
             _btnLockOffset.Enabled = false;
