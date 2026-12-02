@@ -18,6 +18,7 @@ public class CameraIntrinsics
     public int CalibratedImageHeight { get; set; }
     public double CalibratedHeightMm { get; set; }
     public bool IsCoplanarCalibration { get; set; }
+    public double MeasuredSquareLengthMm { get; set; }
 
     public bool IsValid => CameraMatrix[0] != 0;
 }

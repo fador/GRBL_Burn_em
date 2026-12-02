@@ -582,9 +582,254 @@ public class CalibrationUxTests
         {
             using var form = new CharucoBoardSetupForm();
             form.ApplyEmulatorPreset();
-            Assert.Contains("120.0 × 120.0 mm", form.BoardSummaryText);
-            Assert.Contains("24.0 mm", form.BoardSummaryText);
-            Assert.Contains("16.8 mm", form.BoardSummaryText);
+            Assert.Contains("100.0 × 100.0 mm", form.BoardSummaryText);
+            Assert.Contains("20.0 mm", form.BoardSummaryText);
+            Assert.Contains("14.0 mm", form.BoardSummaryText);
         });
+    }
+
+    [Theory]
+    [InlineData(false, 0f)]
+    [InlineData(true, 0.15f)]
+    public void AutoCaptureCalibration_WithWrongBoardSquareLength_RecoversExactFovAndCleanMosaicFromMachineMotion(
+        bool simulateDistortion, float k1)
+    {
+        var cam = VirtualCamera.Instance;
+        float origOx = cam.OffsetX, origOy = cam.OffsetY, origOz = cam.OffsetZ;
+        float origFovW = cam.FovWidth, origFovH = cam.FovHeight;
+        int origRx = cam.ResX, origRy = cam.ResY;
+        bool origDist = cam.SimulateDistortion;
+        float origK1 = cam.DistortionK1, origK2 = cam.DistortionK2;
+        bool origCross = cam.DrawCrosshair;
+        float origNoise = cam.NoiseLevel;
+        float origX = EmulatorLogic.Instance.X, origY = EmulatorLogic.Instance.Y;
+
+        try
+        {
+            const float trueFovW = 140f, trueFovH = 105f;
+            const float offX = 50f, offY = 0f;
+            const float bedScale = 1.5f;
+            const float workW = 400f, workH = 400f;
+
+            cam.OffsetX = offX;
+            cam.OffsetY = offY;
+            cam.OffsetZ = 100f;
+            cam.FovWidth = trueFovW;
+            cam.FovHeight = trueFovH;
+            cam.ResX = 1280;
+            cam.ResY = 960;
+            cam.SimulateDistortion = simulateDistortion;
+            cam.DistortionK1 = k1;
+            cam.DistortionK2 = 0f;
+            cam.DrawCrosshair = false;
+            cam.NoiseLevel = 0f;
+
+            using var bed = new Bitmap((int)(workW * bedScale), (int)(workH * bedScale));
+            using (var g = Graphics.FromImage(bed))
+            {
+                g.Clear(Color.Beige);
+                using var redBrush = new SolidBrush(Color.FromArgb(255, 220, 0, 0));
+                foreach (var (tx, ty) in new[] { (260f, 220f), (90f, 310f) })
+                {
+                    var tl = EmulatorBoardRenderer.CncToBedPixel(new PointF(tx - 7f, ty + 7f), bedScale, bed.Height);
+                    g.FillRectangle(redBrush, tl.X, tl.Y, 14f * bedScale, 14f * bedScale);
+                }
+            }
+
+            // Bed has a 120 mm (24 mm square) 5x5 board, while app BoardConfig is misconfigured to 20 mm squares.
+            EmulatorBoardRenderer.DrawBoard(bed, bedScale, 50f, 50f, 5, 120f,
+                new Dictionary(Dictionary.PredefinedDictionaryName.Dict4X4_50));
+
+            var wrongCfg = new CharucoBoardConfig
+            {
+                DictionaryName = "DICT_4X4_50",
+                SquaresX = 5,
+                SquaresY = 5,
+                SquareLengthMm = 20f,
+                MarkerLengthMm = 15f
+            };
+            var engine = new CameraCalibrationEngine(wrongCfg);
+
+            var mats = new List<Mat>();
+            var positions = new List<PointF?>();
+            CameraIntrinsics? intrinsics;
+            try
+            {
+                for (int r = 0; r < 5; r++)
+                {
+                    for (int c = 0; c < 5; c++)
+                    {
+                        float hx = 60f + (c - 2) * 25f;
+                        float hy = 110f + (r - 2) * 25f;
+                        EmulatorLogic.Instance.X = hx;
+                        EmulatorLogic.Instance.Y = hy;
+                        using var raw = cam.Capture(bed, bedScale);
+                        mats.Add(CameraCalibrationEngine.BitmapToMat(raw));
+                        positions.Add(new PointF(hx, hy));
+                    }
+                }
+                intrinsics = engine.CalibrateLens(mats, positions);
+            }
+            finally
+            {
+                foreach (var m in mats) m.Dispose();
+            }
+
+            Assert.NotNull(intrinsics);
+            Assert.True(intrinsics!.IsValid);
+            Assert.InRange(intrinsics.MeasuredSquareLengthMm, 23.4, 24.6);
+
+            var (fovW, fovH, shiftX, shiftY) = CameraCalibrationEngine.ComputeScanGeometry(
+                intrinsics, (float)intrinsics.CalibratedHeightMm, 1280, 960);
+
+            Assert.True(Math.Abs(fovW - trueFovW) < 2.0f,
+                $"k1={k1}: expected fovW ~ {trueFovW}, got {fovW:F2}");
+            Assert.True(Math.Abs(fovH - trueFovH) < 2.0f,
+                $"k1={k1}: expected fovH ~ {trueFovH}, got {fovH:F2}");
+
+            var (fracX, fracY) = CameraCalibrationEngine.ComputeValidFovScale(1280, 960, intrinsics);
+            var gridPoints = WorkspaceScanForm.ComputeScanGridPoints(
+                workW, workH, fovW * fracX, fovH * fracY, offX, offY, overlap: 0.2f);
+
+            var bounds = new RectangleF(0f, 0f, workW, workH);
+            var mosaic = new ScanMosaicBuilder(bounds, pixelsPerMm: 2f);
+            foreach (var pt in gridPoints)
+            {
+                EmulatorLogic.Instance.X = pt.X;
+                EmulatorLogic.Instance.Y = pt.Y;
+                using var raw = cam.Capture(bed, bedScale);
+                using var rawMat = CameraCalibrationEngine.BitmapToMat(raw);
+                var scaled = CameraCalibrationEngine.ScaleIntrinsics(intrinsics, raw.Width, raw.Height);
+                using var undMat = engine.UndistortImage(rawMat, scaled);
+                using var undBmp = CameraCalibrationEngine.MatToBitmap(undMat);
+                using var scanFrame = CameraCalibrationEngine.CreateScanFrame(undBmp, scaled);
+
+                mosaic.AddFrame(scanFrame, pt.X + offX + shiftX, pt.Y + offY + shiftY, fovW, fovH);
+            }
+
+            using var composite = mosaic.RenderBitmap();
+            foreach (var (tx, ty) in new[] { (260f, 220f), (90f, 310f) })
+            {
+                int x0 = Math.Max(0, (int)Math.Floor((tx - 15f) / workW * composite.Width));
+                int x1 = Math.Min(composite.Width - 1, (int)Math.Ceiling((tx + 15f) / workW * composite.Width));
+                int y0 = Math.Max(0, (int)Math.Floor((ty - 15f) / workH * composite.Height));
+                int y1 = Math.Min(composite.Height - 1, (int)Math.Ceiling((ty + 15f) / workH * composite.Height));
+                double sx = 0, sy = 0;
+                int cnt = 0;
+                for (int my = y0; my <= y1; my++)
+                {
+                    float wy = (my + 0.5f) / composite.Height * workH;
+                    for (int mx = x0; mx <= x1; mx++)
+                    {
+                        Color c = composite.GetPixel(mx, my);
+                        if (c.A > 128 && c.R > 170 && c.G < 80 && c.B < 80)
+                        {
+                            float wx = (mx + 0.5f) / composite.Width * workW;
+                            sx += wx; sy += wy; cnt++;
+                        }
+                    }
+                }
+                Assert.True(cnt > 0, $"Target ({tx},{ty}) not found in mosaic");
+                float cx = (float)(sx / cnt), cy = (float)(sy / cnt);
+                Assert.True(Math.Abs(cx - tx) < 2.0f && Math.Abs(cy - ty) < 2.0f,
+                    $"k1={k1} target ({tx},{ty}): got ({cx:F2},{cy:F2})");
+            }
+        }
+        finally
+        {
+            cam.OffsetX = origOx; cam.OffsetY = origOy; cam.OffsetZ = origOz;
+            cam.FovWidth = origFovW; cam.FovHeight = origFovH;
+            cam.ResX = origRx; cam.ResY = origRy;
+            cam.SimulateDistortion = origDist;
+            cam.DistortionK1 = origK1; cam.DistortionK2 = origK2;
+            cam.DrawCrosshair = origCross;
+            cam.NoiseLevel = origNoise;
+            EmulatorLogic.Instance.X = origX;
+            EmulatorLogic.Instance.Y = origY;
+        }
+    }
+
+    [Fact]
+    public void AutoCaptureCalibration_StationaryPositions_FallsBackToBoardScale()
+    {
+        var cam = VirtualCamera.Instance;
+        float origOx = cam.OffsetX, origOy = cam.OffsetY, origOz = cam.OffsetZ;
+        float origFovW = cam.FovWidth, origFovH = cam.FovHeight;
+        int origRx = cam.ResX, origRy = cam.ResY;
+        bool origDist = cam.SimulateDistortion;
+        float origK1 = cam.DistortionK1, origK2 = cam.DistortionK2;
+        bool origCross = cam.DrawCrosshair;
+        float origNoise = cam.NoiseLevel;
+        float origX = EmulatorLogic.Instance.X, origY = EmulatorLogic.Instance.Y;
+
+        try
+        {
+            cam.OffsetX = 50f; cam.OffsetY = 0f; cam.OffsetZ = 100f;
+            cam.FovWidth = 140f; cam.FovHeight = 105f;
+            cam.ResX = 1280; cam.ResY = 960;
+            cam.SimulateDistortion = false;
+            cam.DistortionK1 = 0f; cam.DistortionK2 = 0f;
+            cam.DrawCrosshair = false;
+            cam.NoiseLevel = 0f;
+
+            using var bed = new Bitmap(600, 600);
+            using (var g = Graphics.FromImage(bed)) g.Clear(Color.Beige);
+            EmulatorBoardRenderer.DrawBoard(bed, 1.5f, 50f, 50f, 5, 120f,
+                new Dictionary(Dictionary.PredefinedDictionaryName.Dict4X4_50));
+
+            var cfg = new CharucoBoardConfig
+            {
+                DictionaryName = "DICT_4X4_50",
+                SquaresX = 5,
+                SquaresY = 5,
+                SquareLengthMm = 24f,
+                MarkerLengthMm = 16.8f
+            };
+            var engine = new CameraCalibrationEngine(cfg);
+
+            var mats = new List<Mat>();
+            var stationaryPositions = new List<PointF?>();
+            CameraIntrinsics? intrinsics;
+            try
+            {
+                for (int r = 0; r < 3; r++)
+                {
+                    for (int c = 0; c < 3; c++)
+                    {
+                        EmulatorLogic.Instance.X = 60f + (c - 1) * 20f;
+                        EmulatorLogic.Instance.Y = 110f + (r - 1) * 20f;
+                        using var raw = cam.Capture(bed, 1.5f);
+                        mats.Add(CameraCalibrationEngine.BitmapToMat(raw));
+                        stationaryPositions.Add(new PointF(0f, 0f));
+                    }
+                }
+                intrinsics = engine.CalibrateLens(mats, stationaryPositions);
+            }
+            finally
+            {
+                foreach (var m in mats) m.Dispose();
+            }
+
+            Assert.NotNull(intrinsics);
+            Assert.True(intrinsics!.IsValid);
+            Assert.Equal(0.0, intrinsics.MeasuredSquareLengthMm, 4);
+
+            var (fovW, fovH, _, _) = CameraCalibrationEngine.ComputeScanGeometry(
+                intrinsics, (float)intrinsics.CalibratedHeightMm, 1280, 960);
+            Assert.InRange(fovW, 138f, 142f);
+            Assert.InRange(fovH, 103f, 107f);
+        }
+        finally
+        {
+            cam.OffsetX = origOx; cam.OffsetY = origOy; cam.OffsetZ = origOz;
+            cam.FovWidth = origFovW; cam.FovHeight = origFovH;
+            cam.ResX = origRx; cam.ResY = origRy;
+            cam.SimulateDistortion = origDist;
+            cam.DistortionK1 = origK1; cam.DistortionK2 = origK2;
+            cam.DrawCrosshair = origCross;
+            cam.NoiseLevel = origNoise;
+            EmulatorLogic.Instance.X = origX;
+            EmulatorLogic.Instance.Y = origY;
+        }
     }
 }

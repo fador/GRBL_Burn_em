@@ -228,9 +228,10 @@ public class CameraCalibrationEngine
         public int[] Ids = Array.Empty<int>();
         public int Width;
         public int Height;
+        public PointF? MachinePos;
     }
 
-    public CameraIntrinsics? CalibrateLens(List<Mat> images)
+    public CameraIntrinsics? CalibrateLens(List<Mat> images, IReadOnlyList<PointF?>? machinePositions = null)
     {
         if (images == null || images.Count < 6) return null;
 
@@ -239,8 +240,9 @@ public class CameraCalibrationEngine
         var param = DetectorParameters.GetDefault();
 
         var views = new List<DetectedView>();
-        foreach (var image in images)
+        for (int idx = 0; idx < images.Count; idx++)
         {
+            var image = images[idx];
             if (image.IsEmpty) continue;
             using var grey = new Mat();
             if (image.NumberOfChannels > 1)
@@ -268,7 +270,8 @@ public class CameraCalibrationEngine
                 BoardPts = GetBoardPoints(idArr),
                 Ids = idArr,
                 Width = image.Width,
-                Height = image.Height
+                Height = image.Height,
+                MachinePos = (machinePositions != null && idx < machinePositions.Count) ? machinePositions[idx] : null
             });
         }
 
@@ -276,7 +279,7 @@ public class CameraCalibrationEngine
 
         if (AreViewsCoplanar(views))
         {
-            var coplanar = CalibrateLensCoplanar(views, views[0].Width, views[0].Height);
+            var coplanar = CalibrateLensCoplanar(views, views[0].Width, views[0].Height, BoardConfig.SquareLengthMm);
             if (coplanar != null) return coplanar;
         }
 
@@ -392,7 +395,8 @@ public class CameraCalibrationEngine
         return Math.Sqrt(dx * dx + dy * dy);
     }
 
-    private static CameraIntrinsics? CalibrateLensCoplanar(List<DetectedView> views, int imgW, int imgH)
+    private static CameraIntrinsics? CalibrateLensCoplanar(
+        List<DetectedView> views, int imgW, int imgH, float boardSquareLengthMm)
     {
         int nViews = views.Count;
         double fBase = Math.Max(imgW, imgH);
@@ -454,6 +458,7 @@ public class CameraCalibrationEngine
 
         var (bestParams, rmse1, fx1, fy1, maxR2) = sol1.Value;
         double[] acceptedParams = bestParams;
+        bool usedK2 = false;
         double cxBest = bestParams[4], cyBest = bestParams[5];
         double k1Best = bestParams[6], k2Best = 0.0;
         double rmseBest = rmse1;
@@ -476,6 +481,7 @@ public class CameraCalibrationEngine
                     IsDistortionMonotonic(imgW, imgH, fx2, fy2, prm2[4], prm2[5], prm2[6], prm2[7]))
                 {
                     acceptedParams = prm2;
+                    usedK2 = true;
                     fx1 = fx2;
                     fy1 = fy2;
                     cxBest = prm2[4];
@@ -490,8 +496,17 @@ public class CameraCalibrationEngine
         if (!IsDistortionMonotonic(imgW, imgH, fx1, fy1, cxBest, cyBest, k1Best, k2Best))
             return null;
 
-        double sx = Math.Sqrt(acceptedParams[0] * acceptedParams[0] + acceptedParams[1] * acceptedParams[1]);
-        double calibratedHeightMm = sx > 1e-6 ? fx1 / sx : 0;
+        int nGlobal = usedK2 ? 8 : 7;
+        double boardSx = Math.Sqrt(acceptedParams[0] * acceptedParams[0] + acceptedParams[1] * acceptedParams[1]);
+        double calibratedHeightMm = boardSx > 1e-6 ? fx1 / boardSx : 0;
+        double measuredSquareLengthMm = 0;
+
+        if (TryEstimateMachineScale(views, acceptedParams, nGlobal, out double suMachine, out _))
+        {
+            calibratedHeightMm = fx1 / suMachine;
+            if (boardSquareLengthMm > 0 && boardSx > 1e-6)
+                measuredSquareLengthMm = boardSquareLengthMm * (boardSx / suMachine);
+        }
 
         return new CameraIntrinsics
         {
@@ -502,8 +517,123 @@ public class CameraCalibrationEngine
             CalibratedImageWidth = imgW,
             CalibratedImageHeight = imgH,
             CalibratedHeightMm = calibratedHeightMm,
-            IsCoplanarCalibration = true
+            IsCoplanarCalibration = true,
+            MeasuredSquareLengthMm = measuredSquareLengthMm
         };
+    }
+
+    private static bool TryEstimateMachineScale(
+        List<DetectedView> views, double[] prm, int nGlobal,
+        out double suMachine, out double svMachine)
+    {
+        suMachine = 0;
+        svMachine = 0;
+
+        var samples = new List<(double hx, double hy, double tx, double ty)>();
+        for (int v = 0; v < views.Count; v++)
+        {
+            if (views[v].MachinePos is { } pos)
+            {
+                samples.Add((pos.X, pos.Y, prm[nGlobal + 2 * v], prm[nGlobal + 2 * v + 1]));
+            }
+        }
+
+        int count = samples.Count;
+        if (count < 2) return false;
+
+        double mx = 0, my = 0, mtx = 0, mty = 0;
+        foreach (var s in samples)
+        {
+            mx += s.hx; my += s.hy;
+            mtx += s.tx; mty += s.ty;
+        }
+        mx /= count; my /= count;
+        mtx /= count; mty /= count;
+
+        double sxx = 0, sxy = 0, syy = 0;
+        double rxx = 0, rxy = 0, ryx = 0, ryy = 0;
+        foreach (var s in samples)
+        {
+            double dhx = s.hx - mx, dhy = s.hy - my;
+            double dtx = s.tx - mtx, dty = s.ty - mty;
+            sxx += dhx * dhx;
+            sxy += dhx * dhy;
+            syy += dhy * dhy;
+            rxx += dtx * dhx;
+            rxy += dtx * dhy;
+            ryx += dty * dhx;
+            ryy += dty * dhy;
+        }
+
+        double det = sxx * syy - sxy * sxy;
+        if (count >= 3 && sxx > 10.0 && syy > 10.0 && det > 10.0)
+        {
+            double m00 = (rxx * syy - rxy * sxy) / det;
+            double m01 = (rxy * sxx - rxx * sxy) / det;
+            double m10 = (ryx * syy - ryy * sxy) / det;
+            double m11 = (ryy * sxx - ryx * sxy) / det;
+
+            double sumSqErr = 0;
+            foreach (var s in samples)
+            {
+                double dhx = s.hx - mx, dhy = s.hy - my;
+                double dtx = s.tx - mtx, dty = s.ty - mty;
+                double ex = dtx - (m00 * dhx + m01 * dhy);
+                double ey = dty - (m10 * dhx + m11 * dhy);
+                sumSqErr += ex * ex + ey * ey;
+            }
+            double fitRms = Math.Sqrt(sumSqErr / count);
+            if (fitRms >= 3.0) return false;
+
+            double su = Math.Sqrt(m00 * m00 + m01 * m01);
+            double sv = Math.Sqrt(m10 * m10 + m11 * m11);
+            double mDet = Math.Abs(m00 * m11 - m01 * m10);
+            if (su > 0.5 && sv > 0.5 && mDet / (su * sv) > 0.85)
+            {
+                suMachine = su;
+                svMachine = sv;
+                return true;
+            }
+            return false;
+        }
+
+        if (sxx + syy >= 100.0)
+        {
+            double angle = 0.5 * Math.Atan2(2.0 * sxy, sxx - syy);
+            double ux = Math.Cos(angle), uy = Math.Sin(angle);
+            double denom = 0, mxNum = 0, myNum = 0;
+            foreach (var s in samples)
+            {
+                double dh = (s.hx - mx) * ux + (s.hy - my) * uy;
+                double dtx = s.tx - mtx, dty = s.ty - mty;
+                denom += dh * dh;
+                mxNum += dtx * dh;
+                myNum += dty * dh;
+            }
+            if (denom < 100.0) return false;
+
+            double mx1 = mxNum / denom, my1 = myNum / denom;
+            double sumSqErr = 0;
+            foreach (var s in samples)
+            {
+                double dh = (s.hx - mx) * ux + (s.hy - my) * uy;
+                double ex = (s.tx - mtx) - mx1 * dh;
+                double ey = (s.ty - mty) - my1 * dh;
+                sumSqErr += ex * ex + ey * ey;
+            }
+            double fitRms = Math.Sqrt(sumSqErr / count);
+            if (fitRms >= 3.0) return false;
+
+            double s1 = Math.Sqrt(mx1 * mx1 + my1 * my1);
+            if (s1 > 0.5)
+            {
+                suMachine = s1;
+                svMachine = s1;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static (double[] Params, double Rmse, double Fx, double Fy, double MaxR2)? SolveCoplanarLM(
@@ -1000,7 +1130,8 @@ public class CameraCalibrationEngine
             CalibratedImageWidth = newWidth,
             CalibratedImageHeight = newHeight,
             CalibratedHeightMm = src.CalibratedHeightMm,
-            IsCoplanarCalibration = src.IsCoplanarCalibration
+            IsCoplanarCalibration = src.IsCoplanarCalibration,
+            MeasuredSquareLengthMm = src.MeasuredSquareLengthMm
         };
     }
 

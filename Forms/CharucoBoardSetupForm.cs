@@ -124,8 +124,8 @@ public partial class CharucoBoardSetupForm : Form
         _cmbDict.SelectedItem = "DICT_4X4_50";
         _nudSquaresX.Value = 5;
         _nudSquaresY.Value = 5;
-        _nudSquareLen.Value = 24.0m;
-        _nudMarkerLen.Value = 16.8m;
+        _nudSquareLen.Value = 20.0m;
+        _nudMarkerLen.Value = 14.0m;
         UpdateSummary();
         UpdatePreview();
     }

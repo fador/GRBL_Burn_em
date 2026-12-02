@@ -367,7 +367,7 @@ public partial class EmulatorForm : Form
         y += 28;
 
         (_nudBoardSquares, y) = AddNumeric(parent, "Squares:", 5, 3, 10, 0, ref y);
-        (_nudBoardSize, y) = AddNumeric(parent, "Board size (mm):", 120, 30, 500, ref y);
+        (_nudBoardSize, y) = AddNumeric(parent, "Board size (mm):", 100, 30, 500, ref y);
         var lblBoardDims = new Label { Left = 10, Top = y, Width = 260, AutoSize = true, ForeColor = Color.DarkBlue };
         void UpdateBoardDimsLabel()
         {

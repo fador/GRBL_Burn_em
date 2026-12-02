@@ -20,6 +20,7 @@ namespace grbl_burn_em.Forms;
 public partial class LensCalibrationForm : Form
 {
     private PictureBox _picPreview = null!;
+    private Label _lblBoardInfo = null!;
     private Label _lblStatus = null!;
     private Label _lblCount = null!;
     private Label _lblResults = null!;
@@ -40,8 +41,10 @@ public partial class LensCalibrationForm : Form
     private CancellationTokenSource? _captureCts;
 
     private readonly List<Mat> _capturedFrames = new();
+    private readonly List<PointF?> _capturedPositions = new();
     private Mat? _rawFrame;
     private readonly object _rawFrameLock = new();
+    private long _lastFrameTick;
     private bool _calibrated;
     private CameraIntrinsics? _result;
 
@@ -53,8 +56,24 @@ public partial class LensCalibrationForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        UpdateBoardInfoLabel();
         if (!CameraManager.Instance.IsRunning)
             _lblStatus.Text = "Camera not running. Start camera first.";
+    }
+
+    private void UpdateBoardInfoLabel()
+    {
+        var cfg = CameraManager.Instance.CalibrationStore.BoardConfig;
+        if (cfg == null)
+        {
+            _lblBoardInfo.ForeColor = Color.DarkRed;
+            _lblBoardInfo.Text = "Board: not configured (open ChArUco Board Setup)";
+        }
+        else
+        {
+            _lblBoardInfo.ForeColor = Color.DarkSlateGray;
+            _lblBoardInfo.Text = $"Board: {cfg.DictionaryName} {cfg.SquaresX}×{cfg.SquaresY}, {cfg.SquareLengthMm:F1} mm sq ({cfg.SquaresX * cfg.SquareLengthMm:F0}×{cfg.SquaresY * cfg.SquareLengthMm:F0} mm)";
+        }
     }
 
     private void InitializeComponent()
@@ -71,8 +90,9 @@ public partial class LensCalibrationForm : Form
         _picPreview = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.Black };
         mainLayout.Controls.Add(_picPreview, 0, 0);
 
-        var sidePanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9, Padding = new Padding(10), AutoScroll = true };
+        var sidePanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 10, Padding = new Padding(10), AutoScroll = true };
         sidePanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -83,16 +103,20 @@ public partial class LensCalibrationForm : Form
         sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
+        _lblBoardInfo = new Label { Text = "Board: checking...", Dock = DockStyle.Top, AutoSize = true, TextAlign = ContentAlignment.MiddleCenter, Margin = new Padding(0, 0, 0, 2) };
+        sidePanel.Controls.Add(_lblBoardInfo, 0, 0);
+
         _lblCount = new Label { Text = "0 views captured (need 6+)", Dock = DockStyle.Top, AutoSize = true, MinimumSize = new Size(0, 26), TextAlign = ContentAlignment.MiddleCenter };
-        sidePanel.Controls.Add(_lblCount, 0, 0);
+        sidePanel.Controls.Add(_lblCount, 0, 1);
 
         _lblStatus = new Label { Text = "Ready", Dock = DockStyle.Top, AutoSize = true, MinimumSize = new Size(0, 32), TextAlign = ContentAlignment.MiddleCenter, Margin = new Padding(0, 2, 0, 4) };
         sidePanel.SizeChanged += (s, e) =>
         {
             int w = Math.Max(200, sidePanel.ClientSize.Width - 28);
+            _lblBoardInfo.MaximumSize = new Size(w, 0);
             _lblStatus.MaximumSize = new Size(w, 0);
         };
-        sidePanel.Controls.Add(_lblStatus, 0, 1);
+        sidePanel.Controls.Add(_lblStatus, 0, 2);
 
         var gridGroup = new GroupBox { Text = "Auto Capture Grid", Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(6) };
         var gridLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, RowCount = 5 };
@@ -124,15 +148,15 @@ public partial class LensCalibrationForm : Form
         _cmbDirection.SelectedIndex = 1;
         gridLayout.Controls.Add(_cmbDirection, 1, 4);
         gridGroup.Controls.Add(gridLayout);
-        sidePanel.Controls.Add(gridGroup, 0, 2);
+        sidePanel.Controls.Add(gridGroup, 0, 3);
 
         _btnCapture = new Button { Text = "Capture Current View", Dock = DockStyle.Fill, Height = 35 };
         _btnCapture.Click += (s, e) => CaptureCurrentView();
-        sidePanel.Controls.Add(_btnCapture, 0, 3);
+        sidePanel.Controls.Add(_btnCapture, 0, 4);
 
         _btnAutoCapture = new Button { Text = "Auto Capture (scan grid)", Dock = DockStyle.Fill, Height = 35, BackColor = Color.LightGreen };
         _btnAutoCapture.Click += async (s, e) => await AutoCapture();
-        sidePanel.Controls.Add(_btnAutoCapture, 0, 4);
+        sidePanel.Controls.Add(_btnAutoCapture, 0, 5);
 
         var pnlBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
         _btnCalibrate = new Button { Text = "Calibrate", Width = 80, Height = 30, Enabled = false };
@@ -148,6 +172,7 @@ public partial class LensCalibrationForm : Form
         {
             foreach (var f in _capturedFrames) f.Dispose();
             _capturedFrames.Clear();
+            _capturedPositions.Clear();
             _result = null;
             _calibrated = false;
             _btnCalibrate.Enabled = false;
@@ -165,13 +190,13 @@ public partial class LensCalibrationForm : Form
         pnlBtns.Controls.Add(btnClear);
         pnlBtns.Controls.Add(btnClose);
         pnlBtns.Controls.Add(_chkPreviewUndistorted);
-        sidePanel.Controls.Add(pnlBtns, 0, 5);
+        sidePanel.Controls.Add(pnlBtns, 0, 6);
         CancelButton = btnClose;
 
         _lblResults = new Label { Text = "", Dock = DockStyle.Fill, TextAlign = ContentAlignment.TopCenter };
-        sidePanel.Controls.Add(_lblResults, 0, 6);
+        sidePanel.Controls.Add(_lblResults, 0, 7);
 
-        sidePanel.Controls.Add(new Label { Text = "Tip: Place board in camera view (or click Center on Board), then run Auto Capture.", Font = new Font("Arial", 7.5f), ForeColor = Color.Gray, AutoSize = true }, 0, 7);
+        sidePanel.Controls.Add(new Label { Text = "Tip: Place board in camera view (or click Center on Board), then run Auto Capture.", Font = new Font("Arial", 7.5f), ForeColor = Color.Gray, AutoSize = true }, 0, 8);
 
         var moveLayout = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
         moveLayout.Controls.Add(new Label { Text = "Go to:", AutoSize = true, Margin = new Padding(0, 5, 3, 0), TextAlign = ContentAlignment.MiddleLeft });
@@ -191,7 +216,7 @@ public partial class LensCalibrationForm : Form
         moveLayout.Controls.Add(nudGoY);
         moveLayout.Controls.Add(btnGo);
         moveLayout.Controls.Add(btnCenter);
-        sidePanel.Controls.Add(moveLayout, 0, 8);
+        sidePanel.Controls.Add(moveLayout, 0, 9);
 
         mainLayout.Controls.Add(sidePanel, 1, 0);
         Controls.Add(mainLayout);
@@ -224,6 +249,7 @@ public partial class LensCalibrationForm : Form
                 _rawFrame = mat.Clone();
                 old?.Dispose();
             }
+            System.Threading.Interlocked.Exchange(ref _lastFrameTick, Environment.TickCount64);
 
             var store = CameraManager.Instance.CalibrationStore;
             if (store.BoardConfig == null) return;
@@ -307,6 +333,7 @@ public partial class LensCalibrationForm : Form
             }
 
             _capturedFrames.Add(rawCopy);
+            _capturedPositions.Add(SerialInterface.Instance.IsConnected ? SerialInterface.Instance.MachinePosition : null);
             _lblCount.Text = $"{_capturedFrames.Count} views (need 6+)";
             _btnCalibrate.Enabled = _capturedFrames.Count >= 6;
         }
@@ -317,7 +344,7 @@ public partial class LensCalibrationForm : Form
         }
     }
 
-    private bool TryCaptureBoard()
+    private bool TryCaptureBoard(PointF? machinePos = null)
     {
         Mat? rawCopy = null;
         lock (_rawFrameLock)
@@ -338,6 +365,7 @@ public partial class LensCalibrationForm : Form
             if (detection.Detected)
             {
                 _capturedFrames.Add(rawCopy);
+                _capturedPositions.Add(machinePos);
                 return true;
             }
 
@@ -417,9 +445,16 @@ public partial class LensCalibrationForm : Form
 
                     try { await WaitForPositionAndIdle(targetX, targetY, 15000, token); }
                     catch (OperationCanceledException) { break; }
+                    SerialInterface.Instance.Write("?");
+                    long arrivedTick = Environment.TickCount64;
                     await Task.Delay(150, token);
+                    for (int waitMs = 0; waitMs < 500 && System.Threading.Interlocked.Read(ref _lastFrameTick) <= arrivedTick; waitMs += 25)
+                    {
+                        await Task.Delay(25, token);
+                    }
 
-                    bool detected = TryCaptureBoard();
+                    var actualPos = SerialInterface.Instance.MachinePosition;
+                    bool detected = TryCaptureBoard(actualPos);
                     int idx = r * cols + c + 1;
                     string mark = detected ? "✓" : "✗";
                     this.BeginInvoke(new Action(() =>
@@ -579,7 +614,7 @@ public partial class LensCalibrationForm : Form
             _btnSave.Enabled = true;
             _chkPreviewUndistorted.Checked = true;
 
-            _lblResults.Text = FormatCalibrationSummary("Single-view calibrated!", result);
+            _lblResults.Text = FormatCalibrationSummary("Single-view calibrated!", result, store.BoardConfig);
             _lblCount.Text = "1 view (single-image mode)";
         }
         catch (Exception ex)
@@ -596,7 +631,7 @@ public partial class LensCalibrationForm : Form
             if (store.BoardConfig == null) return;
 
             var engine = new CameraCalibrationEngine(store.BoardConfig);
-            var result = engine.CalibrateLens(_capturedFrames);
+            var result = engine.CalibrateLens(_capturedFrames, _capturedPositions);
 
             if (result == null)
             {
@@ -609,7 +644,7 @@ public partial class LensCalibrationForm : Form
             _btnSave.Enabled = true;
             _chkPreviewUndistorted.Checked = true;
 
-            _lblResults.Text = FormatCalibrationSummary($"Calibrated! {result.UsedViewCount} views", result);
+            _lblResults.Text = FormatCalibrationSummary($"Calibrated! {result.UsedViewCount} views", result, store.BoardConfig);
         }
         catch (Exception ex)
         {
@@ -617,7 +652,7 @@ public partial class LensCalibrationForm : Form
         }
     }
 
-    private static string FormatCalibrationSummary(string header, CameraIntrinsics result)
+    private static string FormatCalibrationSummary(string header, CameraIntrinsics result, CharucoBoardConfig? boardConfig)
     {
         string fovLine = "";
         if (result.CalibratedHeightMm > 0 && result.CalibratedImageWidth > 0 && result.CalibratedImageHeight > 0)
@@ -627,10 +662,20 @@ public partial class LensCalibrationForm : Form
                 result.CalibratedImageWidth, result.CalibratedImageHeight);
             fovLine = $"\nCalib Z={result.CalibratedHeightMm:F1} mm | FOV={fovW:F1}×{fovH:F1} mm";
         }
+        string scaleNote = "";
+        if (result.MeasuredSquareLengthMm > 0 && boardConfig != null &&
+            Math.Abs(result.MeasuredSquareLengthMm - boardConfig.SquareLengthMm) / Math.Max(boardConfig.SquareLengthMm, 1f) > 0.03)
+        {
+            scaleNote = $"\nMotion measured {result.MeasuredSquareLengthMm:F1} mm sq (config {boardConfig.SquareLengthMm:F1} mm) — FOV uses machine scale!";
+        }
+        else if (result.UsedViewCount == 1 && boardConfig != null)
+        {
+            scaleNote = $"\n(Quick Calib assumes {boardConfig.SquareLengthMm:F1} mm sq; Auto Capture verifies scale via motion)";
+        }
         return $"{header}\nRMSE: {result.ReprojectionError:F4} px\n" +
                $"fx={result.CameraMatrix[0]:F1} fy={result.CameraMatrix[4]:F1}\n" +
                $"cx={result.CameraMatrix[2]:F1} cy={result.CameraMatrix[5]:F1}\n" +
-               $"k1={result.DistCoeffs[0]:F4} k2={result.DistCoeffs[1]:F4}{fovLine}";
+               $"k1={result.DistCoeffs[0]:F4} k2={result.DistCoeffs[1]:F4}{fovLine}{scaleNote}";
     }
 
     private void SaveCalibration()
@@ -638,6 +683,24 @@ public partial class LensCalibrationForm : Form
         if (_result == null) return;
 
         var store = CameraManager.Instance.CalibrationStore;
+        if (_result.MeasuredSquareLengthMm > 0 && store.BoardConfig != null &&
+            Math.Abs(_result.MeasuredSquareLengthMm - store.BoardConfig.SquareLengthMm) / Math.Max(store.BoardConfig.SquareLengthMm, 1f) > 0.03)
+        {
+            var res = MessageBox.Show(
+                this,
+                $"Machine motion measured board squares as {_result.MeasuredSquareLengthMm:F1} mm, but Board Setup is configured as {store.BoardConfig.SquareLengthMm:F1} mm.\n\n" +
+                $"FOV is already calibrated accurately from machine motion. Update Board Setup to {_result.MeasuredSquareLengthMm:F1} mm squares so Auto ChArUco Offset also matches?",
+                "Update Board Square Size?",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (res == DialogResult.Yes)
+            {
+                double ratio = _result.MeasuredSquareLengthMm / store.BoardConfig.SquareLengthMm;
+                store.BoardConfig.MarkerLengthMm = (float)Math.Round(store.BoardConfig.MarkerLengthMm * ratio, 1);
+                store.BoardConfig.SquareLengthMm = (float)Math.Round(_result.MeasuredSquareLengthMm, 1);
+                UpdateBoardInfoLabel();
+            }
+        }
         store.Intrinsics = _result;
         if (_result.CalibratedHeightMm > 0 && store.Offset != null &&
             (_result.IsCoplanarCalibration || store.Offset.OffsetZ <= 0))
