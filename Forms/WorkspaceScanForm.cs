@@ -16,6 +16,7 @@ namespace grbl_burn_em.Forms;
 public partial class WorkspaceScanForm : Form
 {
     private Label _lblStatus = null!;
+    private Label _lblCalibSummary = null!;
     private ProgressBar _progressBar = null!;
     private NumericUpDown _nudOverlap = null!;
     private NumericUpDown _nudSpeed = null!;
@@ -32,27 +33,39 @@ public partial class WorkspaceScanForm : Form
         InitializeComponent();
     }
 
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        UpdateCalibrationSummary();
+    }
+
     private void InitializeComponent()
     {
         Text = "Workspace Scan";
-        Size = new Size(460, 270);
+        Size = new Size(490, 320);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(15) };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Padding = new Padding(15) };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        layout.Controls.Add(new Label { Text = "Grid Scan: Moves machine, captures frames at each grid point,\nreconstructs full work area image.", AutoSize = true }, 0, 0);
+        layout.Controls.Add(new Label { Text = "Grid Scan: Moves machine, captures frames at each grid point,\nreconstructs full work area image.", AutoSize = true, Margin = new Padding(0, 0, 0, 6) }, 0, 0);
+
+        _lblCalibSummary = new Label { Text = "Checking calibration...", AutoSize = true, ForeColor = Color.DarkSlateGray, Margin = new Padding(0, 0, 0, 8) };
+        layout.Controls.Add(_lblCalibSummary, 0, 1);
 
         float defaultSpeed = Math.Clamp(AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed, 100f, 20000f);
         var pnlParams = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, WrapContents = false };
         pnlParams.Controls.Add(new Label { Text = "Overlap (%):", AutoSize = true, Margin = new Padding(0, 5, 2, 0) });
         _nudOverlap = new NumericUpDown { Minimum = 0, Maximum = 90, Value = 20, Width = 50 };
+        _nudOverlap.ValueChanged += (s, e) => UpdateCalibrationSummary();
         pnlParams.Controls.Add(_nudOverlap);
 
         pnlParams.Controls.Add(new Label { Text = "Speed:", AutoSize = true, Margin = new Padding(8, 5, 2, 0) });
@@ -63,13 +76,13 @@ public partial class WorkspaceScanForm : Form
         _nudSettleMs = new NumericUpDown { Minimum = 0, Maximum = 2000, Increment = 50, Value = 150, Width = 55 };
         pnlParams.Controls.Add(_nudSettleMs);
 
-        layout.Controls.Add(pnlParams, 0, 1);
+        layout.Controls.Add(pnlParams, 0, 2);
 
-        _progressBar = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee };
+        _progressBar = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee, Height = 22 };
         _progressBar.Visible = false;
-        layout.Controls.Add(_progressBar, 0, 2);
+        layout.Controls.Add(_progressBar, 0, 3);
 
-        var pnlBtns = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true };
+        var pnlBtns = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, Margin = new Padding(0, 6, 0, 6) };
         _btnStart = new Button { Text = "Start Scan", Width = 100, Height = 35 };
         _btnStart.Click += async (s, e) => await StartScanAsync();
         _btnCancel = new Button { Text = "Cancel", Width = 80, Enabled = false };
@@ -85,12 +98,55 @@ public partial class WorkspaceScanForm : Form
         pnlBtns.Controls.Add(_btnStart);
         pnlBtns.Controls.Add(_btnCancel);
         pnlBtns.Controls.Add(_btnClear);
-        layout.Controls.Add(pnlBtns, 0, 3);
+        layout.Controls.Add(pnlBtns, 0, 4);
 
         _lblStatus = new Label { Text = "Ready", Dock = DockStyle.Fill, TextAlign = ContentAlignment.TopCenter };
-        layout.Controls.Add(_lblStatus, 0, 4);
+        layout.Controls.Add(_lblStatus, 0, 5);
 
         Controls.Add(layout);
+    }
+
+    private void UpdateCalibrationSummary()
+    {
+        var config = AppConfiguration.Instance;
+        var store = CameraManager.Instance.CalibrationStore;
+        float workW = config.ActiveProfile.WorkAreaWidth;
+        float workH = config.ActiveProfile.WorkAreaHeight;
+        float offX = store.Offset?.OffsetX ?? config.CameraOverlayX;
+        float offY = store.Offset?.OffsetY ?? config.CameraOverlayY;
+
+        float fovW = config.CameraOverlayWidth;
+        float fovH = config.CameraOverlayHeight;
+        float validFracX = 1f, validFracY = 1f;
+        float effectiveZ = (store.Offset?.OffsetZ > 0)
+            ? store.Offset.OffsetZ
+            : (float)(store.Intrinsics?.CalibratedHeightMm ?? 0);
+
+        if (store.HasIntrinsics && effectiveZ > 0)
+        {
+            var intr = store.Intrinsics!;
+            if (intr.CameraMatrix[0] > 0 && intr.CameraMatrix[4] > 0)
+            {
+                int fw = CameraManager.Instance.LastFrameWidth > 0 ? CameraManager.Instance.LastFrameWidth : intr.CalibratedImageWidth;
+                int fh = CameraManager.Instance.LastFrameHeight > 0 ? CameraManager.Instance.LastFrameHeight : intr.CalibratedImageHeight;
+                if (fw > 0 && fh > 0)
+                {
+                    (fovW, fovH, _, _) = CameraCalibrationEngine.ComputeScanGeometry(intr, effectiveZ, fw, fh);
+                    var scaled = CameraCalibrationEngine.ScaleIntrinsics(intr, fw, fh);
+                    (validFracX, validFracY) = CameraCalibrationEngine.ComputeValidFovScale(fw, fh, scaled);
+                }
+            }
+        }
+
+        float overlap = (float)_nudOverlap.Value / 100f;
+        int gridCount = ComputeScanGridPoints(workW, workH, fovW * validFracX, fovH * validFracY, offX, offY, overlap).Count;
+
+        if (!store.HasIntrinsics)
+            _lblCalibSummary.Text = $"Warning: Lens not calibrated. Fallback FOV {fovW:F0}×{fovH:F0} mm ({gridCount} stops).";
+        else if (effectiveZ <= 0)
+            _lblCalibSummary.Text = $"Warning: Height Z not set. Fallback FOV {fovW:F0}×{fovH:F0} mm ({gridCount} stops).";
+        else
+            _lblCalibSummary.Text = $"Offset ({offX:F1}, {offY:F1}, Z={effectiveZ:F1}) mm | FOV {fovW:F1}×{fovH:F1} mm | {gridCount} stops";
     }
 
     public static List<PointF> ComputeScanGridPoints(
@@ -185,7 +241,10 @@ public partial class WorkspaceScanForm : Form
             string warningPrefix = "";
 
             var store = CameraManager.Instance.CalibrationStore;
-            if (store.HasIntrinsics && store.HasOffset && store.Offset!.OffsetZ > 0)
+            float effectiveZ = (store.Offset?.OffsetZ > 0)
+                ? store.Offset.OffsetZ
+                : (float)(store.Intrinsics?.CalibratedHeightMm ?? 0);
+            if (store.HasIntrinsics && effectiveZ > 0)
             {
                 var intrinsics = store.Intrinsics!;
                 if (intrinsics.CameraMatrix != null && intrinsics.CameraMatrix.Length >= 9 && intrinsics.CameraMatrix[0] > 0 && intrinsics.CameraMatrix[4] > 0)
@@ -196,10 +255,9 @@ public partial class WorkspaceScanForm : Form
                     int fh = CameraManager.Instance.LastFrameHeight > 0
                         ? CameraManager.Instance.LastFrameHeight
                         : intrinsics.CalibratedImageHeight;
-                    float z = store.Offset.OffsetZ;
 
                     (fovW, fovH, shiftX, shiftY) =
-                        CameraCalibrationEngine.ComputeScanGeometry(intrinsics, z, fw, fh);
+                        CameraCalibrationEngine.ComputeScanGeometry(intrinsics, effectiveZ, fw, fh);
 
                     var scaled = CameraCalibrationEngine.ScaleIntrinsics(intrinsics, fw, fh);
                     (validFracX, validFracY) = CameraCalibrationEngine.ComputeValidFovScale(fw, fh, scaled);
@@ -210,7 +268,7 @@ public partial class WorkspaceScanForm : Form
                 warningPrefix = "Lens not calibrated - frames will NOT be undistorted. ";
                 _lblStatus.Text = warningPrefix.Trim();
             }
-            else if (!store.HasOffset || store.Offset!.OffsetZ <= 0)
+            else if (effectiveZ <= 0)
             {
                 warningPrefix = "OffsetZ not set - using fallback overlay FOV. ";
                 _lblStatus.Text = warningPrefix.Trim();

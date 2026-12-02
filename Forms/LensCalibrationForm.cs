@@ -73,9 +73,9 @@ public partial class LensCalibrationForm : Form
 
         var sidePanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9, Padding = new Padding(10), AutoScroll = true };
         sidePanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
-        sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
-        sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 165));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -83,33 +83,43 @@ public partial class LensCalibrationForm : Form
         sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         sidePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        _lblCount = new Label { Text = "0 views captured (need 6+)", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
+        _lblCount = new Label { Text = "0 views captured (need 6+)", Dock = DockStyle.Top, AutoSize = true, MinimumSize = new Size(0, 26), TextAlign = ContentAlignment.MiddleCenter };
         sidePanel.Controls.Add(_lblCount, 0, 0);
 
-        _lblStatus = new Label { Text = "Ready", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
+        _lblStatus = new Label { Text = "Ready", Dock = DockStyle.Top, AutoSize = true, MinimumSize = new Size(0, 32), TextAlign = ContentAlignment.MiddleCenter, Margin = new Padding(0, 2, 0, 4) };
+        sidePanel.SizeChanged += (s, e) =>
+        {
+            int w = Math.Max(200, sidePanel.ClientSize.Width - 28);
+            _lblStatus.MaximumSize = new Size(w, 0);
+        };
         sidePanel.Controls.Add(_lblStatus, 0, 1);
 
-        var gridGroup = new GroupBox { Text = "Auto Capture Grid", Dock = DockStyle.Fill };
-        var gridLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5 };
-        gridLayout.Controls.Add(new Label { Text = "Rows:" }, 0, 0);
-        _nudGridRows = new NumericUpDown { Minimum = 2, Maximum = 10, Value = 5, Width = 60 };
+        var gridGroup = new GroupBox { Text = "Auto Capture Grid", Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(6) };
+        var gridLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, RowCount = 5 };
+        gridLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        gridLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        for (int r = 0; r < 5; r++)
+            gridLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        gridLayout.Controls.Add(new Label { Text = "Rows:", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
+        _nudGridRows = new NumericUpDown { Minimum = 2, Maximum = 10, Value = 5, Width = 70 };
         gridLayout.Controls.Add(_nudGridRows, 1, 0);
 
-        gridLayout.Controls.Add(new Label { Text = "Cols:" }, 0, 1);
-        _nudGridCols = new NumericUpDown { Minimum = 2, Maximum = 10, Value = 5, Width = 60 };
+        gridLayout.Controls.Add(new Label { Text = "Cols:", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 1);
+        _nudGridCols = new NumericUpDown { Minimum = 2, Maximum = 10, Value = 5, Width = 70 };
         gridLayout.Controls.Add(_nudGridCols, 1, 1);
 
-        gridLayout.Controls.Add(new Label { Text = "Step (mm):" }, 0, 2);
-        _nudStepSize = new NumericUpDown { Minimum = 5, Maximum = 200, Value = 25, Width = 60 };
+        gridLayout.Controls.Add(new Label { Text = "Step (mm):", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 2);
+        _nudStepSize = new NumericUpDown { Minimum = 5, Maximum = 200, Value = 25, Width = 70 };
         gridLayout.Controls.Add(_nudStepSize, 1, 2);
 
         float defaultSpeed = Math.Clamp(AppConfiguration.Instance.ActiveProfile.DefaultTravelSpeed, 100f, 20000f);
-        gridLayout.Controls.Add(new Label { Text = "Speed:" }, 0, 3);
-        _nudFeedRate = new NumericUpDown { Minimum = 100, Maximum = 20000, Increment = 500, Value = (decimal)defaultSpeed, Width = 70 };
+        gridLayout.Controls.Add(new Label { Text = "Speed:", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 3);
+        _nudFeedRate = new NumericUpDown { Minimum = 100, Maximum = 20000, Increment = 500, Value = (decimal)defaultSpeed, Width = 80 };
         gridLayout.Controls.Add(_nudFeedRate, 1, 3);
 
-        gridLayout.Controls.Add(new Label { Text = "Dir:" }, 0, 4);
-        _cmbDirection = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 80 };
+        gridLayout.Controls.Add(new Label { Text = "Dir:", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 4);
+        _cmbDirection = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 95 };
         _cmbDirection.Items.AddRange(new[] { "Row-major", "Snake" });
         _cmbDirection.SelectedIndex = 1;
         gridLayout.Controls.Add(_cmbDirection, 1, 4);
@@ -161,7 +171,7 @@ public partial class LensCalibrationForm : Form
         _lblResults = new Label { Text = "", Dock = DockStyle.Fill, TextAlign = ContentAlignment.TopCenter };
         sidePanel.Controls.Add(_lblResults, 0, 6);
 
-        sidePanel.Controls.Add(new Label { Text = "Tip: Move machine so board is in camera view, then use Auto Capture.\nEmulator: check 'Draw ChArUco board' and set board Y=0.", Font = new Font("Arial", 7), ForeColor = Color.Gray, AutoSize = true }, 0, 7);
+        sidePanel.Controls.Add(new Label { Text = "Tip: Place board in camera view (or click Center on Board), then run Auto Capture.", Font = new Font("Arial", 7.5f), ForeColor = Color.Gray, AutoSize = true }, 0, 7);
 
         var moveLayout = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
         moveLayout.Controls.Add(new Label { Text = "Go to:", AutoSize = true, Margin = new Padding(0, 5, 3, 0), TextAlign = ContentAlignment.MiddleLeft });

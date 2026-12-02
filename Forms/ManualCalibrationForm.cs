@@ -23,37 +23,50 @@ public partial class ManualCalibrationForm : Form
         LoadCurrent();
     }
 
+    private static decimal ClampNud(NumericUpDown nud, double val)
+    {
+        if (double.IsNaN(val) || double.IsInfinity(val)) return nud.Minimum;
+        decimal d;
+        try { d = (decimal)val; }
+        catch (OverflowException) { d = val < 0 ? nud.Minimum : nud.Maximum; }
+        if (d < nud.Minimum) return nud.Minimum;
+        if (d > nud.Maximum) return nud.Maximum;
+        return d;
+    }
+
     private void LoadCurrent()
     {
         var store = CameraManager.Instance.CalibrationStore;
         if (store.HasIntrinsics)
         {
             var ci = store.Intrinsics!;
-            _nudFx.Value = (decimal)ci.CameraMatrix[0];
-            _nudFy.Value = (decimal)ci.CameraMatrix[4];
-            _nudCx.Value = (decimal)ci.CameraMatrix[2];
-            _nudCy.Value = (decimal)ci.CameraMatrix[5];
-            _nudK1.Value = (decimal)ci.DistCoeffs[0];
-            _nudK2.Value = (decimal)ci.DistCoeffs[1];
-            _nudP1.Value = (decimal)ci.DistCoeffs[2];
-            _nudP2.Value = (decimal)ci.DistCoeffs[3];
-            _nudK3.Value = (decimal)ci.DistCoeffs[4];
-            _nudImgW.Value = ci.CalibratedImageWidth > 0 ? ci.CalibratedImageWidth : 1280;
-            _nudImgH.Value = ci.CalibratedImageHeight > 0 ? ci.CalibratedImageHeight : 960;
+            _nudFx.Value = ClampNud(_nudFx, ci.CameraMatrix[0]);
+            _nudFy.Value = ClampNud(_nudFy, ci.CameraMatrix[4]);
+            _nudCx.Value = ClampNud(_nudCx, ci.CameraMatrix[2]);
+            _nudCy.Value = ClampNud(_nudCy, ci.CameraMatrix[5]);
+            _nudK1.Value = ClampNud(_nudK1, ci.DistCoeffs[0]);
+            _nudK2.Value = ClampNud(_nudK2, ci.DistCoeffs[1]);
+            _nudP1.Value = ClampNud(_nudP1, ci.DistCoeffs[2]);
+            _nudP2.Value = ClampNud(_nudP2, ci.DistCoeffs[3]);
+            _nudK3.Value = ClampNud(_nudK3, ci.DistCoeffs[4]);
+            _nudImgW.Value = ClampNud(_nudImgW, ci.CalibratedImageWidth > 0 ? ci.CalibratedImageWidth : 1280);
+            _nudImgH.Value = ClampNud(_nudImgH, ci.CalibratedImageHeight > 0 ? ci.CalibratedImageHeight : 960);
         }
     }
 
     private void InitializeComponent()
     {
-        Text = "Manual Calibration Entry";
-        Size = new Size(390, 530);
+        Text = "Manual Lens Calibration Entry";
+        Size = new Size(400, 560);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 13, Padding = new Padding(10) };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 13, Padding = new Padding(10), AutoScroll = true };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60));
+        for (int r = 0; r < 13; r++)
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         layout.Controls.Add(new Label { Text = "Camera Matrix", Font = new Font("Arial", 10, FontStyle.Bold), AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
         layout.SetColumnSpan(layout.Controls[0], 2);
@@ -77,7 +90,7 @@ public partial class ManualCalibrationForm : Form
 
         _nudImgW = new NumericUpDown { Minimum = 1, Maximum = 100000, Value = 1280, Width = 80 };
         _nudImgH = new NumericUpDown { Minimum = 1, Maximum = 100000, Value = 960, Width = 80 };
-        var imgPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
+        var imgPanel = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
         imgPanel.Controls.Add(new Label { Text = "W:", AutoSize = true, Margin = new Padding(3, 6, 3, 3) });
         imgPanel.Controls.Add(_nudImgW);
         imgPanel.Controls.Add(new Label { Text = " H:", AutoSize = true, Margin = new Padding(3, 6, 3, 3) });
@@ -101,7 +114,7 @@ public partial class ManualCalibrationForm : Form
 
     private static (NumericUpDown nud, TableLayoutPanel tlp) AddRow(TableLayoutPanel tlp, int row, string label, float value, float min, float max)
     {
-        tlp.Controls.Add(new Label { Text = label, TextAlign = ContentAlignment.MiddleLeft }, 0, row);
+        tlp.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, TextAlign = ContentAlignment.MiddleLeft }, 0, row);
         var nud = new NumericUpDown { Minimum = (decimal)min, Maximum = (decimal)max, Value = (decimal)value, DecimalPlaces = 1, Dock = DockStyle.Fill };
         tlp.Controls.Add(nud, 1, row);
         return (nud, tlp);
@@ -109,7 +122,7 @@ public partial class ManualCalibrationForm : Form
 
     private static (NumericUpDown nud, TableLayoutPanel tlp) AddRow(TableLayoutPanel tlp, int row, string label, decimal value, decimal min, decimal max, int decimals)
     {
-        tlp.Controls.Add(new Label { Text = label, TextAlign = ContentAlignment.MiddleLeft }, 0, row);
+        tlp.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, TextAlign = ContentAlignment.MiddleLeft }, 0, row);
         var nud = new NumericUpDown { Minimum = min, Maximum = max, Value = value, DecimalPlaces = decimals, Dock = DockStyle.Fill };
         tlp.Controls.Add(nud, 1, row);
         return (nud, tlp);

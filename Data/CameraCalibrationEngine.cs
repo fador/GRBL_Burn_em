@@ -419,6 +419,7 @@ public class CameraCalibrationEngine
         if (sol1 == null) return null;
 
         var (bestParams, rmse1, fx1, fy1, maxR2) = sol1.Value;
+        double[] acceptedParams = bestParams;
         double cxBest = bestParams[4], cyBest = bestParams[5];
         double k1Best = bestParams[6], k2Best = 0.0;
         double rmseBest = rmse1;
@@ -440,6 +441,7 @@ public class CameraCalibrationEngine
                     Math.Abs(prm2[7]) <= 2.0 &&
                     IsDistortionMonotonic(imgW, imgH, fx2, fy2, prm2[4], prm2[5], prm2[6], prm2[7]))
                 {
+                    acceptedParams = prm2;
                     fx1 = fx2;
                     fy1 = fy2;
                     cxBest = prm2[4];
@@ -454,6 +456,9 @@ public class CameraCalibrationEngine
         if (!IsDistortionMonotonic(imgW, imgH, fx1, fy1, cxBest, cyBest, k1Best, k2Best))
             return null;
 
+        double sx = Math.Sqrt(acceptedParams[0] * acceptedParams[0] + acceptedParams[1] * acceptedParams[1]);
+        double calibratedHeightMm = sx > 1e-6 ? fx1 / sx : 0;
+
         return new CameraIntrinsics
         {
             CameraMatrix = new[] { fx1, 0, cxBest, 0, fy1, cyBest, 0, 0, 1 },
@@ -461,7 +466,8 @@ public class CameraCalibrationEngine
             ReprojectionError = rmseBest,
             UsedViewCount = nViews,
             CalibratedImageWidth = imgW,
-            CalibratedImageHeight = imgH
+            CalibratedImageHeight = imgH,
+            CalibratedHeightMm = calibratedHeightMm
         };
     }
 
@@ -939,7 +945,8 @@ public class CameraCalibrationEngine
             ReprojectionError = src.ReprojectionError,
             UsedViewCount = src.UsedViewCount,
             CalibratedImageWidth = newWidth,
-            CalibratedImageHeight = newHeight
+            CalibratedImageHeight = newHeight,
+            CalibratedHeightMm = src.CalibratedHeightMm
         };
     }
 

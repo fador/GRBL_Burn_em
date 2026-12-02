@@ -143,22 +143,27 @@ Output:
 
 ## 3b. Head-Mounted Offset Calibration
 
-**Menu:** Camera Settings > Calibrate Alignment > **Head-Mounted Offset...**
+**Menu:** Camera Settings > **Head-Mounted Offset...** (or Calibrate Alignment > **Head-Mounted Offset...**)
 
-For a camera attached to the laser head. Computes the offset between laser focal point and camera center.
+For a camera attached to the laser head. Computes or accepts the offset between the laser focal point and the camera optical center: `Camera pos = Head pos + Offset` (`+X` right, `+Y` back/up, `+Z` height above bed).
 
-### Auto (ChArUco)
-1. Complete lens calibration first
-2. Place the ChArUco board on the work area at a known position
-3. Enter the board's **X, Y and Rotation** (board origin, see Stationary Registration)
-4. Move the machine head over the board
-5. Click **Auto (ChArUco Board)**
-6. Computes camera-to-laser offset from board detection + machine position
+### Method 1: Direct Entry (Ruler / Calipers)
+1. Measure the X/Y distance from the laser dot to the camera center and enter **Offset X (mm)** and **Offset Y (mm)** directly.
+2. Enter **Height Z (mm)** (or click **Use Calib Z** if lens calibration already measured the scale height from a coplanar scan).
+3. Verify the live **FOV at Z** readout and click **Save Offset**.
 
-### Manual (Burn Mark)
-1. Place material on the work area
-2. Click **Manual (Burn Mark)** 
-3. Follow prompts: pulse laser → jog to align camera crosshair with burn mark
+### Method 2: Manual Burn Mark (Crosshair Alignment)
+1. Place scrap material under the laser and enter **Power S** and **Time (s)** (default `S200`, `0.30s`).
+2. Click **1. Pulse Laser** to burn a small reference dot.
+3. Use the D-pad and **Step** controls to jog until the live preview's cyan crosshair aligns with the burn mark.
+4. Click **2. Lock Offset**, verify **Height Z (mm)** (pre-filled from `CalibratedHeightMm` if lens calibration was run on a flat board), and click **Save Offset**.
+
+### Method 3: Auto (ChArUco Board)
+1. Complete lens calibration first.
+2. Place the ChArUco board on the work area at a known position.
+3. Enter the board's **Board X, Board Y, and Rotation** (board origin, see Stationary Registration).
+4. Move the machine head so the board is visible in the preview (live detection status is shown below the preview).
+5. Click **Auto Detect (ChArUco)** to compute `(OffsetX, OffsetY, OffsetZ)` automatically, then click **Save Offset**.
 
 Output:
 ```json
@@ -168,7 +173,7 @@ Output:
   "OffsetZ": 100.0
 }
 ```
-- `OffsetZ` is the camera height above the work surface (mm), used for FOV computation
+- `OffsetZ` is the camera scale height above the work surface (mm), used for FOV computation. When `CalibrateLens` runs on coplanar grid views, `CameraIntrinsics.CalibratedHeightMm` is also stored automatically so Manual Burn Mark and Direct Entry can compute the exact FOV even before entering a physical Z.
 
 ## 4. Workspace Scan (Head-Mounted)
 

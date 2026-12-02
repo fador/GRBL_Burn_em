@@ -28,7 +28,10 @@ namespace grbl_burn_em.Controls
         private NumericUpDown _nudHeight = null!;
         
         private Button _btnRefresh = null!;
+        private Button _btnOffsetCalib = null!;
         private CheckBox _chkMounted = null!;
+        private Label _lblCalibStatus = null!;
+        private Label _lblManualFallback = null!;
 
         private long _lastOverlayProcessMs;
         private bool _isLoadingSettings;
@@ -121,30 +124,34 @@ namespace grbl_burn_em.Controls
             _trkOpacity.Scroll += (s, e) => { UpdateConfigFromUI(); UpdateOverlay(); };
             flowOverlay.Controls.Add(_trkOpacity, 1, 1);
 
-            // Manual Transforms
+            // Manual Transforms (fallback when uncalibrated)
+            _lblManualFallback = new Label { Text = "Manual Fallback (uncalibrated):", AutoSize = true, Margin = new Padding(0, 6, 0, 2) };
+            flowOverlay.Controls.Add(_lblManualFallback, 0, 2);
+            flowOverlay.SetColumnSpan(_lblManualFallback, 2);
+
             // X
-            flowOverlay.Controls.Add(new Label { Text = "X:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 2);
+            flowOverlay.Controls.Add(new Label { Text = "X:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 3);
             _nudX = new NumericUpDown { DecimalPlaces = 2, Minimum = -5000, Maximum = 5000, Dock = DockStyle.Fill };
             _nudX.ValueChanged += (s,e) => { UpdateConfigFromUI(); UpdateOverlay(); };
-            flowOverlay.Controls.Add(_nudX, 1, 2);
+            flowOverlay.Controls.Add(_nudX, 1, 3);
             
             // Y
-            flowOverlay.Controls.Add(new Label { Text = "Y:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 3);
+            flowOverlay.Controls.Add(new Label { Text = "Y:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 4);
             _nudY = new NumericUpDown { DecimalPlaces = 2, Minimum = -5000, Maximum = 5000, Dock = DockStyle.Fill };
             _nudY.ValueChanged += (s,e) => { UpdateConfigFromUI(); UpdateOverlay(); };
-            flowOverlay.Controls.Add(_nudY, 1, 3);
+            flowOverlay.Controls.Add(_nudY, 1, 4);
             
             // W
-            flowOverlay.Controls.Add(new Label { Text = "W:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 4);
+            flowOverlay.Controls.Add(new Label { Text = "W:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 5);
             _nudWidth = new NumericUpDown { DecimalPlaces = 2, Minimum = 1, Maximum = 10000, Dock = DockStyle.Fill, Value = 100 };
             _nudWidth.ValueChanged += (s,e) => { UpdateConfigFromUI(); UpdateOverlay(); };
-            flowOverlay.Controls.Add(_nudWidth, 1, 4);
+            flowOverlay.Controls.Add(_nudWidth, 1, 5);
 
             // H
-            flowOverlay.Controls.Add(new Label { Text = "H:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 5);
+            flowOverlay.Controls.Add(new Label { Text = "H:", AutoSize = true, TextAlign = ContentAlignment.MiddleLeft }, 0, 6);
             _nudHeight = new NumericUpDown { DecimalPlaces = 2, Minimum = 1, Maximum = 10000, Dock = DockStyle.Fill, Value = 100 };
             _nudHeight.ValueChanged += (s,e) => { UpdateConfigFromUI(); UpdateOverlay(); };
-            flowOverlay.Controls.Add(_nudHeight, 1, 5);
+            flowOverlay.Controls.Add(_nudHeight, 1, 6);
             
             grpOverlay.Controls.Add(flowOverlay);
             layout.Controls.Add(grpOverlay);
@@ -168,18 +175,27 @@ namespace grbl_burn_em.Controls
 
             layout.Controls.Add(pnlMount);
 
+            var grpCalib = new GroupBox { Text = "Calibration Status", Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(6) };
+            _lblCalibStatus = new Label { Text = "Not calibrated", Dock = DockStyle.Top, AutoSize = true };
+            grpCalib.Controls.Add(_lblCalibStatus);
+            layout.Controls.Add(grpCalib);
+
             _btnCalibrate = new Button { Text = "Calibrate Alignment", Dock = DockStyle.Top, Height = 30 };
             _btnCalibrate.Click += OnCalibrateClick;
             layout.Controls.Add(_btnCalibrate);
 
-            var btnLensCalib = new Button { Text = "Board Setup", Dock = DockStyle.Top, Height = 30 };
-            btnLensCalib.Click += (s, e) =>
+            _btnOffsetCalib = new Button { Text = "Head-Mounted Offset...", Dock = DockStyle.Top, Height = 30 };
+            _btnOffsetCalib.Click += (s, e) =>
             {
-                 using var form = new CharucoBoardSetupForm();
+                 using var form = new OffsetCalibrationForm();
                  var owner = FindForm();
-                 form.ShowDialog(owner);
+                 if (form.ShowDialog(owner) == DialogResult.OK)
+                 {
+                     UpdateOverlay();
+                 }
+                 UpdateUIState();
             };
-            layout.Controls.Add(btnLensCalib);
+            layout.Controls.Add(_btnOffsetCalib);
 
             _btnRefresh = new Button { Text = "Scan Workspace", Dock = DockStyle.Top, Height = 30, BackColor = Color.LightSkyBlue };
             _btnRefresh.Click += OnRefreshClick;
@@ -196,7 +212,58 @@ namespace grbl_burn_em.Controls
         {
             var isMounted = _chkMounted.Checked;
             _btnRefresh.Visible = isMounted;
+            _btnOffsetCalib.Visible = isMounted;
+            UpdateCalibrationSummary();
             UpdateEmulatorButtonState();
+        }
+
+        private void UpdateCalibrationSummary()
+        {
+            var store = CameraManager.Instance.CalibrationStore;
+            var lines = new System.Collections.Generic.List<string>();
+            lines.Add(store.BoardConfig != null
+                ? $"✓ Board: {store.BoardConfig.DictionaryName} ({store.BoardConfig.SquaresX}x{store.BoardConfig.SquaresY})"
+                : "✗ Board: not configured");
+            lines.Add(store.HasIntrinsics
+                ? $"✓ Lens: RMSE {store.Intrinsics!.ReprojectionError:F2} px"
+                : "✗ Lens: not calibrated");
+
+            bool calibratedPositioning = false;
+            if (_chkMounted.Checked)
+            {
+                if (store.HasOffset)
+                {
+                    float effZ = store.Offset!.OffsetZ > 0 ? store.Offset.OffsetZ : (float)(store.Intrinsics?.CalibratedHeightMm ?? 0);
+                    lines.Add($"✓ Offset: ({store.Offset.OffsetX:F1}, {store.Offset.OffsetY:F1}, {effZ:F1}) mm");
+                    calibratedPositioning = store.HasIntrinsics && effZ > 0;
+                }
+                else
+                {
+                    lines.Add("✗ Offset: not calibrated");
+                }
+            }
+            else
+            {
+                if (store.HasRegistration)
+                {
+                    lines.Add($"✓ Registration: RMSE {store.Registration!.ReprojectionError:F2} px");
+                    calibratedPositioning = true;
+                }
+                else
+                {
+                    lines.Add("✗ Registration: not calibrated");
+                }
+            }
+
+            _lblCalibStatus.Text = string.Join("\n", lines);
+            bool allowManual = !calibratedPositioning;
+            _nudX.Enabled = allowManual;
+            _nudY.Enabled = allowManual;
+            _nudWidth.Enabled = allowManual;
+            _nudHeight.Enabled = allowManual;
+            _lblManualFallback.Text = allowManual
+                ? "Manual Fallback (uncalibrated):"
+                : "Manual Fallback (using calibration):";
         }
 
         private void OnConnectEmulator(object? sender, EventArgs e)
@@ -237,39 +304,42 @@ namespace grbl_burn_em.Controls
              var owner = FindForm();
              var menu = new ContextMenuStrip();
 
-             menu.Items.Add("ChArUco Board Setup...", null, (s, args) =>
+             menu.Items.Add("1. ChArUco Board Setup...", null, (s, args) =>
              {
                  using var form = new CharucoBoardSetupForm();
                  form.ShowDialog(owner);
+                 UpdateUIState();
              });
 
-             menu.Items.Add("Lens Calibration (ChArUco)...", null, (s, args) =>
+             menu.Items.Add("2. Lens Calibration (ChArUco)...", null, (s, args) =>
              {
                  using var form = new LensCalibrationForm();
                  form.ShowDialog(owner);
+                 UpdateUIState();
              });
 
-             menu.Items.Add("Stationary Registration...", null, (s, args) =>
+             menu.Items.Add("3a. Stationary Registration...", null, (s, args) =>
              {
                  using var form = new CameraRegistrationForm();
                  form.ShowDialog(owner);
+                 UpdateUIState();
              });
 
              menu.Items.Add("-");
 
-             menu.Items.Add("Head-Mounted Offset...", null, (s, args) =>
+             menu.Items.Add("3b. Head-Mounted Offset...", null, (s, args) =>
              {
                  using var form = new OffsetCalibrationForm();
                  if (form.ShowDialog(owner) == DialogResult.OK)
                  {
-                     UpdateUIState();
                      UpdateOverlay();
                  }
+                 UpdateUIState();
              });
 
              menu.Items.Add("-");
 
-             menu.Items.Add("Workspace Scan...", null, (s, args) =>
+             menu.Items.Add("4. Workspace Scan...", null, (s, args) =>
              {
                  using var form = new WorkspaceScanForm();
                  form.ShowDialog(owner);
@@ -278,15 +348,17 @@ namespace grbl_burn_em.Controls
 
              menu.Items.Add("-");
 
-             menu.Items.Add("Manual Entry...", null, (s, args) =>
+             menu.Items.Add("Manual Lens Entry...", null, (s, args) =>
              {
                  using var form = new ManualCalibrationForm();
                  form.ShowDialog(owner);
+                 UpdateUIState();
              });
 
              menu.Items.Add("Load Calibration from File...", null, (s, args) =>
              {
                  LoadCalibrationFromFile(owner);
+                 UpdateUIState();
              });
 
              menu.Show(_btnCalibrate, new Point(0, _btnCalibrate.Height));
@@ -523,12 +595,15 @@ namespace grbl_burn_em.Controls
                     if (intrinsics.CameraMatrix != null && intrinsics.CameraMatrix.Length >= 9 &&
                         intrinsics.CameraMatrix[0] > 0 && intrinsics.CameraMatrix[4] > 0)
                     {
-                        if (config.CameraIsMounted && store.HasOffset && store.Offset!.OffsetZ > 0)
+                        float effectiveZ = (store.Offset?.OffsetZ > 0)
+                            ? store.Offset.OffsetZ
+                            : (float)intrinsics.CalibratedHeightMm;
+                        if (config.CameraIsMounted && store.HasOffset && effectiveZ > 0)
                         {
                             var (fovW, fovH, shiftX, shiftY) = CameraCalibrationEngine.ComputeScanGeometry(
-                                intrinsics, store.Offset.OffsetZ, frame.Width, frame.Height);
+                                intrinsics, effectiveZ, frame.Width, frame.Height);
                             var headPos = SerialInterface.Instance.MachinePosition;
-                            float camX = headPos.X + store.Offset.OffsetX + shiftX;
+                            float camX = headPos.X + store.Offset!.OffsetX + shiftX;
                             float camY = headPos.Y + store.Offset.OffsetY + shiftY;
                             overlayPos = new PointF(camX - fovW / 2f, camY - fovH / 2f);
                             overlaySize = new SizeF(fovW, fovH);
