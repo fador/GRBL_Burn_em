@@ -142,11 +142,20 @@ public partial class WorkspaceScanForm : Form
         int gridCount = ComputeScanGridPoints(workW, workH, fovW * validFracX, fovH * validFracY, offX, offY, overlap).Count;
 
         if (!store.HasIntrinsics)
+        {
+            _lblCalibSummary.ForeColor = Color.DarkRed;
             _lblCalibSummary.Text = $"Warning: Lens not calibrated. Fallback FOV {fovW:F0}×{fovH:F0} mm ({gridCount} stops).";
+        }
         else if (effectiveZ <= 0)
+        {
+            _lblCalibSummary.ForeColor = Color.DarkRed;
             _lblCalibSummary.Text = $"Warning: Height Z not set. Fallback FOV {fovW:F0}×{fovH:F0} mm ({gridCount} stops).";
+        }
         else
+        {
+            _lblCalibSummary.ForeColor = Color.DarkSlateGray;
             _lblCalibSummary.Text = $"Offset ({offX:F1}, {offY:F1}, Z={effectiveZ:F1}) mm | FOV {fovW:F1}×{fovH:F1} mm | {gridCount} stops";
+        }
     }
 
     public static List<PointF> ComputeScanGridPoints(
@@ -282,6 +291,24 @@ public partial class WorkspaceScanForm : Form
                 return;
             }
 
+            if (store.HasIntrinsics && effectiveZ <= 0)
+            {
+                var confirm = MessageBox.Show(
+                    this,
+                    $"Camera Height Z is not set (0 mm). Without Height Z, Workspace Scan will use the uncalibrated fallback FOV ({fovW:F0}×{fovH:F0} mm), which causes misaligned/doubled seams.\n\n" +
+                    "Re-run Lens Calibration or set Height Z in Head-Mounted Offset first.\n\n" +
+                    "Continue anyway with fallback FOV?",
+                    "Missing Height Z",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (confirm != DialogResult.Yes)
+                {
+                    _lblStatus.Text = "Scan cancelled: set Height Z in Head-Mounted Offset first.";
+                    return;
+                }
+            }
+
             // Ensure head-mounted background mode is active so the scanned frames render on the workbench.
             if (!config.CameraIsMounted)
             {
@@ -328,6 +355,7 @@ public partial class WorkspaceScanForm : Form
                 catch (OperationCanceledException) { break; }
 
                 if (token.IsCancellationRequested) break;
+                SerialInterface.Instance.Write("?");
                 if (settleMs > 0) await Task.Delay(settleMs, token);
 
                 var actualPos = SerialInterface.Instance.MachinePosition;
@@ -341,7 +369,7 @@ public partial class WorkspaceScanForm : Form
                 this.BeginInvoke(new Action(() =>
                 {
                     if (!IsDisposed)
-                        _lblStatus.Text = $"Scanning... {done}/{total}";
+                        _lblStatus.Text = $"{warningPrefix}Scanning... {done}/{total}";
                 }));
             }
 

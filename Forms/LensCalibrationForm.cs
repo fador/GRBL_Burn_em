@@ -579,10 +579,7 @@ public partial class LensCalibrationForm : Form
             _btnSave.Enabled = true;
             _chkPreviewUndistorted.Checked = true;
 
-            _lblResults.Text = $"Single-view calibrated!\nRMSE: {result.ReprojectionError:F4} px\n" +
-                $"fx=fy={result.CameraMatrix[0]:F1}\n" +
-                $"cx={result.CameraMatrix[2]:F1} cy={result.CameraMatrix[5]:F1}\n" +
-                $"k1={result.DistCoeffs[0]:F4} k2={result.DistCoeffs[1]:F4}";
+            _lblResults.Text = FormatCalibrationSummary("Single-view calibrated!", result);
             _lblCount.Text = "1 view (single-image mode)";
         }
         catch (Exception ex)
@@ -612,15 +609,28 @@ public partial class LensCalibrationForm : Form
             _btnSave.Enabled = true;
             _chkPreviewUndistorted.Checked = true;
 
-            _lblResults.Text = $"Calibrated! {result.UsedViewCount} views\nRMSE: {result.ReprojectionError:F4} px\n" +
-                $"fx={result.CameraMatrix[0]:F1} fy={result.CameraMatrix[4]:F1}\n" +
-                $"cx={result.CameraMatrix[2]:F1} cy={result.CameraMatrix[5]:F1}\n" +
-                $"k1={result.DistCoeffs[0]:F4} k2={result.DistCoeffs[1]:F4}";
+            _lblResults.Text = FormatCalibrationSummary($"Calibrated! {result.UsedViewCount} views", result);
         }
         catch (Exception ex)
         {
             MessageBox.Show(this, $"Calibration error: {ex.Message}", "Error");
         }
+    }
+
+    private static string FormatCalibrationSummary(string header, CameraIntrinsics result)
+    {
+        string fovLine = "";
+        if (result.CalibratedHeightMm > 0 && result.CalibratedImageWidth > 0 && result.CalibratedImageHeight > 0)
+        {
+            var (fovW, fovH, _, _) = ComputeScanGeometry(
+                result, (float)result.CalibratedHeightMm,
+                result.CalibratedImageWidth, result.CalibratedImageHeight);
+            fovLine = $"\nCalib Z={result.CalibratedHeightMm:F1} mm | FOV={fovW:F1}×{fovH:F1} mm";
+        }
+        return $"{header}\nRMSE: {result.ReprojectionError:F4} px\n" +
+               $"fx={result.CameraMatrix[0]:F1} fy={result.CameraMatrix[4]:F1}\n" +
+               $"cx={result.CameraMatrix[2]:F1} cy={result.CameraMatrix[5]:F1}\n" +
+               $"k1={result.DistCoeffs[0]:F4} k2={result.DistCoeffs[1]:F4}{fovLine}";
     }
 
     private void SaveCalibration()
@@ -629,6 +639,11 @@ public partial class LensCalibrationForm : Form
 
         var store = CameraManager.Instance.CalibrationStore;
         store.Intrinsics = _result;
+        if (_result.CalibratedHeightMm > 0 && store.Offset != null &&
+            (_result.IsCoplanarCalibration || store.Offset.OffsetZ <= 0))
+        {
+            store.Offset.OffsetZ = (float)_result.CalibratedHeightMm;
+        }
         store.Save();
         MessageBox.Show(this, "Lens calibration saved.", "Saved");
         DialogResult = DialogResult.OK;

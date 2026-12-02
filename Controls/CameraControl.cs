@@ -222,7 +222,7 @@ namespace grbl_burn_em.Controls
             var store = CameraManager.Instance.CalibrationStore;
             var lines = new System.Collections.Generic.List<string>();
             lines.Add(store.BoardConfig != null
-                ? $"✓ Board: {store.BoardConfig.DictionaryName} ({store.BoardConfig.SquaresX}x{store.BoardConfig.SquaresY})"
+                ? $"✓ Board: {store.BoardConfig.DictionaryName} ({store.BoardConfig.SquaresX}x{store.BoardConfig.SquaresY}, {store.BoardConfig.SquareLengthMm:F1}mm sq)"
                 : "✗ Board: not configured");
             lines.Add(store.HasIntrinsics
                 ? $"✓ Lens: RMSE {store.Intrinsics!.ReprojectionError:F2} px"
@@ -234,7 +234,9 @@ namespace grbl_burn_em.Controls
                 if (store.HasOffset)
                 {
                     float effZ = store.Offset!.OffsetZ > 0 ? store.Offset.OffsetZ : (float)(store.Intrinsics?.CalibratedHeightMm ?? 0);
-                    lines.Add($"✓ Offset: ({store.Offset.OffsetX:F1}, {store.Offset.OffsetY:F1}, {effZ:F1}) mm");
+                    lines.Add(effZ > 0
+                        ? $"✓ Offset: ({store.Offset.OffsetX:F1}, {store.Offset.OffsetY:F1}, Z={effZ:F1}) mm"
+                        : $"⚠ Offset: ({store.Offset.OffsetX:F1}, {store.Offset.OffsetY:F1}) mm — Height Z not set!");
                     calibratedPositioning = store.HasIntrinsics && effZ > 0;
                 }
                 else
@@ -676,9 +678,18 @@ namespace grbl_burn_em.Controls
              if (wb2 != null)
              {
                  var config = AppConfiguration.Instance;
+                 var store = CameraManager.Instance.CalibrationStore;
+                 float effZ = (store.Offset?.OffsetZ > 0)
+                     ? store.Offset.OffsetZ
+                     : (float)(store.Intrinsics?.CalibratedHeightMm ?? 0);
+                 bool usingCalibrated = wb2.OverlayIsRectified ||
+                     (_chkMounted.Checked && store.HasIntrinsics && store.HasOffset && effZ > 0);
                  wb2.OverlayImageOpacity = config.CameraOverlayOpacity;
-                 wb2.OverlayImagePosition = new PointF(config.CameraOverlayX, config.CameraOverlayY);
-                 wb2.OverlayImageSize = new SizeF(config.CameraOverlayWidth, config.CameraOverlayHeight);
+                 if (!usingCalibrated)
+                 {
+                     wb2.OverlayImagePosition = new PointF(config.CameraOverlayX, config.CameraOverlayY);
+                     wb2.OverlayImageSize = new SizeF(config.CameraOverlayWidth, config.CameraOverlayHeight);
+                 }
                  wb2.Invalidate();
              }
         }

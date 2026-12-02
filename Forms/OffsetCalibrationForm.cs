@@ -177,11 +177,16 @@ public partial class OffsetCalibrationForm : Form
     private void UpdateFovLabel()
     {
         var store = CameraManager.Instance.CalibrationStore;
-        if (!store.HasIntrinsics || _offsetZ <= 0)
+        if (!store.HasIntrinsics)
         {
-            _lblFov.Text = !store.HasIntrinsics
-                ? "FOV: calibrate lens to compute"
-                : "FOV: enter Height Z > 0 to compute";
+            _lblFov.ForeColor = Color.DarkRed;
+            _lblFov.Text = "FOV: calibrate lens to compute";
+            return;
+        }
+        if (_offsetZ <= 0)
+        {
+            _lblFov.ForeColor = Color.DarkRed;
+            _lblFov.Text = "FOV: Height Z is 0 — scan will use fallback FOV!";
             return;
         }
 
@@ -190,12 +195,23 @@ public partial class OffsetCalibrationForm : Form
         int fh = CameraManager.Instance.LastFrameHeight > 0 ? CameraManager.Instance.LastFrameHeight : intr.CalibratedImageHeight;
         if (fw <= 0 || fh <= 0)
         {
+            _lblFov.ForeColor = Color.DarkBlue;
             _lblFov.Text = "FOV: waiting for frame size";
             return;
         }
 
         var (fovW, fovH, _, _) = CameraCalibrationEngine.ComputeScanGeometry(intr, _offsetZ, fw, fh);
-        _lblFov.Text = $"FOV at Z={_offsetZ:F1} mm: {fovW:F1} × {fovH:F1} mm";
+        double calibZ = intr.CalibratedHeightMm;
+        if (intr.IsCoplanarCalibration && calibZ > 0 && Math.Abs(_offsetZ - calibZ) > 0.5)
+        {
+            _lblFov.ForeColor = Color.DarkOrange;
+            _lblFov.Text = $"FOV at Z={_offsetZ:F1} mm: {fovW:F1} × {fovH:F1} mm (differs from Calib Z={calibZ:F1} mm — click 'Use Calib Z')";
+        }
+        else
+        {
+            _lblFov.ForeColor = Color.DarkBlue;
+            _lblFov.Text = $"FOV at Z={_offsetZ:F1} mm: {fovW:F1} × {fovH:F1} mm";
+        }
     }
 
     private void InitializeComponent()
@@ -232,6 +248,7 @@ public partial class OffsetCalibrationForm : Form
         {
             int w = Math.Max(200, sidePanel.ClientSize.Width - 24);
             _lblInfo.MaximumSize = new Size(w, 0);
+            _lblFov.MaximumSize = new Size(w - 16, 0);
         };
         sidePanel.Controls.Add(_lblInfo, 0, 0);
 
@@ -731,6 +748,10 @@ public partial class OffsetCalibrationForm : Form
         _offsetY = (float)_nudOffsetY.Value;
         _offsetZ = (float)_nudOffsetZ.Value;
         var store = CalibrationStore.Load();
+        if (_offsetZ <= 0 && store.Intrinsics?.CalibratedHeightMm > 0)
+        {
+            _offsetZ = (float)store.Intrinsics.CalibratedHeightMm;
+        }
         store.Offset = new HeadMountedOffset
         {
             OffsetX = _offsetX,

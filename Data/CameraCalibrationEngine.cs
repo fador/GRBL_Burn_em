@@ -110,7 +110,7 @@ public class CameraCalibrationEngine
 
         var flags = CalibType.UseIntrinsicGuess | CalibType.FixAspectRatio
                   | CalibType.FixPrincipalPoint | CalibType.ZeroTangentDist
-                  | CalibType.FixK3;
+                  | CalibType.FixK2 | CalibType.FixK3;
 
         double rmse;
         try
@@ -122,12 +122,8 @@ public class CameraCalibrationEngine
         }
         catch
         {
-            rvecs.Dispose();
-            tvecs.Dispose();
             return null;
         }
-        rvecs.Dispose();
-        tvecs.Dispose();
 
         double[] cm = new double[9];
         double[] dc = new double[5];
@@ -137,6 +133,20 @@ public class CameraCalibrationEngine
         if (rmse > 5 || double.IsNaN(rmse) || Math.Abs(dc[0]) > 10 || Math.Abs(dc[1]) > 10)
             return null;
 
+        if (!IsDistortionMonotonic(imgW, imgH, cm[0], cm[4], cm[2], cm[5], dc[0], dc[1]))
+            return null;
+
+        double calibratedHeightMm = 0;
+        if (rvecs.Size > 0 && tvecs.Size > 0)
+        {
+            double[] rvec = ExtractVec3(rvecs[0]);
+            double[] tvec = ExtractVec3(tvecs[0]);
+            calibratedHeightMm = ComputeCameraHeightFromPose(rvec, tvec);
+        }
+
+        if (calibratedHeightMm <= 0 || double.IsNaN(calibratedHeightMm) || double.IsInfinity(calibratedHeightMm))
+            return null;
+
         return new CameraIntrinsics
         {
             CameraMatrix = cm,
@@ -144,8 +154,32 @@ public class CameraCalibrationEngine
             ReprojectionError = rmse,
             UsedViewCount = 1,
             CalibratedImageWidth = imgW,
-            CalibratedImageHeight = imgH
+            CalibratedImageHeight = imgH,
+            CalibratedHeightMm = calibratedHeightMm,
+            IsCoplanarCalibration = true
         };
+    }
+
+    private static double[] ExtractVec3(Mat mat)
+    {
+        double[] v = new double[3];
+        if (mat.IsEmpty) return v;
+        if (mat.Depth == DepthType.Cv64F)
+        {
+            Marshal.Copy(mat.DataPointer, v, 0, Math.Min(3, mat.Rows * mat.Cols));
+            return v;
+        }
+        using var f64 = new Mat();
+        mat.ConvertTo(f64, DepthType.Cv64F);
+        Marshal.Copy(f64.DataPointer, v, 0, Math.Min(3, f64.Rows * f64.Cols));
+        return v;
+    }
+
+    private static double ComputeCameraHeightFromPose(double[] rvec, double[] tvec)
+    {
+        double[] r = RodriguesToMatrix(rvec);
+        double cbz = -(r[2] * tvec[0] + r[5] * tvec[1] + r[8] * tvec[2]);
+        return Math.Abs(cbz);
     }
 
     /// <summary>
@@ -467,7 +501,8 @@ public class CameraCalibrationEngine
             UsedViewCount = nViews,
             CalibratedImageWidth = imgW,
             CalibratedImageHeight = imgH,
-            CalibratedHeightMm = calibratedHeightMm
+            CalibratedHeightMm = calibratedHeightMm,
+            IsCoplanarCalibration = true
         };
     }
 
@@ -786,6 +821,22 @@ public class CameraCalibrationEngine
             Marshal.Copy(distCoeffs.DataPointer, dc, 0, Math.Min(5, distCoeffs.Rows * distCoeffs.Cols));
 
             if (double.IsNaN(rmse) || double.IsInfinity(rmse)) return null;
+
+            var heights = new List<double>();
+            int poseCount = Math.Min(rvecs.Size, tvecs.Size);
+            for (int i = 0; i < poseCount; i++)
+            {
+                double hMm = ComputeCameraHeightFromPose(ExtractVec3(rvecs[i]), ExtractVec3(tvecs[i]));
+                if (hMm > 0 && !double.IsNaN(hMm) && !double.IsInfinity(hMm))
+                    heights.Add(hMm);
+            }
+            double medianHeightMm = 0;
+            if (heights.Count > 0)
+            {
+                heights.Sort();
+                medianHeightMm = heights[heights.Count / 2];
+            }
+
             return new CameraIntrinsics
             {
                 CameraMatrix = cm,
@@ -793,7 +844,9 @@ public class CameraCalibrationEngine
                 ReprojectionError = rmse,
                 UsedViewCount = validCount,
                 CalibratedImageWidth = imgW,
-                CalibratedImageHeight = imgH
+                CalibratedImageHeight = imgH,
+                CalibratedHeightMm = medianHeightMm,
+                IsCoplanarCalibration = false
             };
         }
 
@@ -946,7 +999,8 @@ public class CameraCalibrationEngine
             UsedViewCount = src.UsedViewCount,
             CalibratedImageWidth = newWidth,
             CalibratedImageHeight = newHeight,
-            CalibratedHeightMm = src.CalibratedHeightMm
+            CalibratedHeightMm = src.CalibratedHeightMm,
+            IsCoplanarCalibration = src.IsCoplanarCalibration
         };
     }
 

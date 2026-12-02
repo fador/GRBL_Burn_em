@@ -367,9 +367,21 @@ public partial class EmulatorForm : Form
         y += 28;
 
         (_nudBoardSquares, y) = AddNumeric(parent, "Squares:", 5, 3, 10, 0, ref y);
-        _nudBoardSquares.ValueChanged += (s, e) => { if (_drawCharuco) DrawCharucoBoard(); };
         (_nudBoardSize, y) = AddNumeric(parent, "Board size (mm):", 120, 30, 500, ref y);
-        _nudBoardSize.ValueChanged += (s, e) => { if (_drawCharuco) DrawCharucoBoard(); };
+        var lblBoardDims = new Label { Left = 10, Top = y, Width = 260, AutoSize = true, ForeColor = Color.DarkBlue };
+        void UpdateBoardDimsLabel()
+        {
+            int sq = (int)_nudBoardSquares.Value;
+            float sz = (float)_nudBoardSize.Value;
+            float sqLen = sz / sq;
+            float mkLen = sqLen * 0.7f;
+            lblBoardDims.Text = $"App Board Setup: {sq}×{sq}, Square {sqLen:F1} mm, Marker {mkLen:F1} mm";
+        }
+        UpdateBoardDimsLabel();
+        parent.Controls.Add(lblBoardDims);
+        y += 22;
+        _nudBoardSquares.ValueChanged += (s, e) => { UpdateBoardDimsLabel(); if (_drawCharuco) DrawCharucoBoard(); };
+        _nudBoardSize.ValueChanged += (s, e) => { UpdateBoardDimsLabel(); if (_drawCharuco) DrawCharucoBoard(); };
         (_nudBoardX, y) = AddNumeric(parent, "Board X (mm):", 50, 0, 400, ref y);
         _nudBoardX.ValueChanged += (s, e) => { _boardX = (float)_nudBoardX.Value; if (_drawCharuco) DrawCharucoBoard(); };
         (_nudBoardY, y) = AddNumeric(parent, "Board Y (mm):", 50, 0, 400, ref y);
