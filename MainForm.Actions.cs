@@ -181,6 +181,10 @@ public partial class MainForm
             }
             return true;
         }
+        if (!IsGridFocused(this.ActiveControl) && TrySelectToolKey(keyData))
+        {
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
     }
 

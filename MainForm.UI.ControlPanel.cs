@@ -5,6 +5,9 @@ namespace grbl_burn_em;
 
 public partial class MainForm
 {
+    // Enables controls that need a live machine connection. Set once they exist.
+    private Action<bool>? _setMachineControlsEnabled;
+
     private static Panel CreateControlDivider()
     {
         return new Panel
@@ -112,6 +115,7 @@ public partial class MainForm
                     _lblStatusConnection.Text = "Disconnected";
                     _lblStatusConnection.ForeColor = Color.Red;
                 }
+                _setMachineControlsEnabled?.Invoke(connected);
             });
         };
 
@@ -388,6 +392,20 @@ public partial class MainForm
 
         grpFraming.Controls.Add(framingLayout);
         flow.Controls.Add(grpFraming);
+
+        // Stop stays enabled: it must always work. Disabled buttons drop
+        // their colour so they don't look clickable.
+        var machineButtons = new[] { btnStart, btnPause, btnFrame, btnOutline, btnMark };
+        var machineColors = machineButtons.ToDictionary(b => b, b => b.BackColor);
+        _setMachineControlsEnabled = connected =>
+        {
+            foreach (var b in machineButtons)
+            {
+                b.Enabled = connected;
+                b.BackColor = connected ? machineColors[b] : SystemColors.Control;
+            }
+        };
+        _setMachineControlsEnabled(SerialInterface.Instance.IsConnected);
 
         if (_workbench != null) _workbench.Invalidate();
         if (_controlPanel != null) _controlPanel.Controls.Add(flow);

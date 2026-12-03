@@ -22,7 +22,10 @@ namespace grbl_burn_em.Controls
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            
+
+            // Take focus from property fields so keyboard shortcuts work again.
+            Focus();
+
             // 1. Reset State
             if (e.Button == MouseButtons.Left && !_isPanning) ResetInteractionState();
 

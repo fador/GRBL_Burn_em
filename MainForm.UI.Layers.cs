@@ -27,6 +27,7 @@ public partial class MainForm
              ProjectState.Instance.Layers.Add(newLayer);
              InitializeLayers(); // Refresh
         };
+        _toolTip.SetToolTip(btnAdd, "Add layer");
         _layerPanel.Controls.Add(btnAdd);
 
         foreach (var layer in ProjectState.Instance.Layers)

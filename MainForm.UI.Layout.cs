@@ -286,6 +286,7 @@ public partial class MainForm
                 Dock = DockStyle.Fill,
                 AutoGenerateColumns = false,
                 DataSource = ProjectState.Instance.Objects,
+                BackgroundColor = SystemColors.Window,
                 SelectionMode = DataGridViewSelectionMode.FullRowSelect,
                 RowHeadersVisible = false,
                 MultiSelect = true,
@@ -485,6 +486,7 @@ public partial class MainForm
                 Dock = DockStyle.Fill,
                 AutoGenerateColumns = false,
                 DataSource = ProjectState.Instance.Layers,
+                BackgroundColor = SystemColors.Window,
                 SelectionMode = DataGridViewSelectionMode.FullRowSelect,
                 RowHeadersVisible = false,
                 MultiSelect = false
@@ -799,6 +801,9 @@ public partial class MainForm
 
             this.Load += (s, e) =>
             {
+                // Disable property fields until something is selected.
+                UpdateSelectedObjects();
+
                 if (rightSplit.Height > 360)
                 {
                     rightSplit.Panel1MinSize = 150;
