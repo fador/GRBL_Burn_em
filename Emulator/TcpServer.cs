@@ -23,11 +23,7 @@ public class TcpServer
     {
         try
         {
-            _listenCts?.Cancel();
-            _listenCts?.Dispose();
-            try { _listener?.Stop(); } catch { }
-            try { _client?.Close(); } catch { }
-            _client = null;
+            Stop();
 
             _listenCts = new CancellationTokenSource();
             var listener = new TcpListener(IPAddress.Any, port);
@@ -40,6 +36,26 @@ public class TcpServer
         catch (Exception ex)
         {
             Log?.Invoke($"Server Start Error: {ex.Message}");
+        }
+    }
+
+    public void Stop()
+    {
+        var cts = Interlocked.Exchange(ref _listenCts, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+        var listener = Interlocked.Exchange(ref _listener, null);
+        if (listener != null)
+        {
+            try { listener.Stop(); } catch { }
+        }
+        var client = Interlocked.Exchange(ref _client, null);
+        if (client != null)
+        {
+            try { client.Close(); } catch { }
         }
     }
 

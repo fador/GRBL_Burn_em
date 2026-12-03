@@ -56,6 +56,8 @@ public partial class EmulatorForm : Form
     private PointF _panOffset;
     private Point _panStart;
     private bool _isPanning;
+    private System.Windows.Forms.Timer? _refreshTimer;
+    private Action? _onStateChanged;
 
     public EmulatorForm()
     {
@@ -77,8 +79,13 @@ public partial class EmulatorForm : Form
 
     private void WireEvents()
     {
+        _onStateChanged = () =>
+        {
+            if (!IsDisposed && !Disposing && _workArea != null && !_workArea.IsDisposed)
+                _workArea.Invalidate();
+        };
         EmulatorLogic.Instance.LogMessage += OnLog;
-        EmulatorLogic.Instance.StateChanged += () => _workArea?.Invalidate();
+        EmulatorLogic.Instance.StateChanged += _onStateChanged;
         EmulatorLogic.Instance.BurnMark += OnBurnMark;
         EmulatorLogic.Instance.WorkAreaWidth = _workW;
         EmulatorLogic.Instance.WorkAreaHeight = _workH;
@@ -98,23 +105,59 @@ public partial class EmulatorForm : Form
         };
         CameraServer.Instance.Start(2346);
 
-        var timer = new System.Windows.Forms.Timer { Interval = 33 };
-        timer.Tick += (s, e) => _workArea?.Invalidate();
-        timer.Start();
+        _refreshTimer = new System.Windows.Forms.Timer { Interval = 33 };
+        _refreshTimer.Tick += (s, e) => _workArea?.Invalidate();
+        _refreshTimer.Start();
 
         LogMessage("Emulator started. Serial:2345 Camera:2346");
     }
 
     private void LogMessage(string msg)
     {
-        if (InvokeRequired) { Invoke(new Action<string>(LogMessage), msg); return; }
+        if (IsDisposed || Disposing || !IsHandleCreated || _logBox == null || _logBox.IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<string>(LogMessage), msg); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         _logBox.AppendText(DateTime.Now.ToString("HH:mm:ss") + " " + msg + "\r\n");
     }
 
     private void OnLog(string msg)
     {
-        if (InvokeRequired) { Invoke(new Action<string>(OnLog), msg); return; }
+        if (IsDisposed || Disposing || !IsHandleCreated || _logBox == null || _logBox.IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<string>(OnLog), msg); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         _logBox.AppendText(msg + "\r\n");
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        _refreshTimer?.Stop();
+        _refreshTimer?.Dispose();
+        _refreshTimer = null;
+
+        EmulatorLogic.Instance.LogMessage -= OnLog;
+        if (_onStateChanged != null)
+        {
+            EmulatorLogic.Instance.StateChanged -= _onStateChanged;
+            _onStateChanged = null;
+        }
+        EmulatorLogic.Instance.BurnMark -= OnBurnMark;
+        TcpServer.Instance.Log -= OnLog;
+        CameraServer.Instance.CaptureProvider = null;
+
+        TcpServer.Instance.Stop();
+        CameraServer.Instance.Stop();
+
+        base.OnFormClosing(e);
     }
 
     private void OnBurnMark(float x, float y, float power)

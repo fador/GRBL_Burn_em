@@ -95,12 +95,11 @@ public partial class MainForm
             }
         };
 
-        SerialInterface.Instance.ConnectionStatusChanged += (connected) =>
+        _onSerialConnectionChanged = (connected) =>
         {
-            if (btnConnect.IsDisposed || btnConnect.Disposing || !btnConnect.IsHandleCreated) return;
-            btnConnect.BeginInvoke(() =>
+            SafeBeginInvoke(btnConnect, () =>
             {
-                if (btnConnect.IsDisposed) return;
+                if (btnConnect.IsDisposed || _lblStatusConnection == null || _lblStatusConnection.IsDisposed) return;
                 if (connected)
                 {
                     btnConnect.Text = "Disconnect";
@@ -118,9 +117,11 @@ public partial class MainForm
                 _setMachineControlsEnabled?.Invoke(connected);
             });
         };
+        SerialInterface.Instance.ConnectionStatusChanged += _onSerialConnectionChanged;
 
-        SerialInterface.Instance.LineReceived += (line) =>
+        _onSerialLineReceivedLimits = (line) =>
         {
+            if (this.IsDisposed || this.Disposing) return;
             if (line.StartsWith("$130="))
             {
                 if (float.TryParse(line.Substring(5), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float xMax))
@@ -129,8 +130,7 @@ public partial class MainForm
                     {
                         AppConfiguration.Instance.ActiveProfile.WorkAreaWidth = xMax;
                         AppConfiguration.Instance.Save();
-                        if (_workbench != null && !_workbench.IsDisposed && _workbench.IsHandleCreated)
-                            _workbench.BeginInvoke(() => _workbench.Invalidate());
+                        SafeBeginInvoke(_workbench, () => { if (!_workbench.IsDisposed) _workbench.Invalidate(); });
                     }
                 }
             }
@@ -142,31 +142,31 @@ public partial class MainForm
                     {
                         AppConfiguration.Instance.ActiveProfile.WorkAreaHeight = yMax;
                         AppConfiguration.Instance.Save();
-                        if (_workbench != null && !_workbench.IsDisposed && _workbench.IsHandleCreated)
-                            _workbench.BeginInvoke(() => _workbench.Invalidate());
+                        SafeBeginInvoke(_workbench, () => { if (!_workbench.IsDisposed) _workbench.Invalidate(); });
                     }
                 }
             }
         };
+        SerialInterface.Instance.LineReceived += _onSerialLineReceivedLimits;
 
-        SerialInterface.Instance.StatusReceived += (state, pos) =>
+        _onSerialStatusReceived = (state, pos) =>
         {
-            if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
-            _statusStrip.BeginInvoke(() =>
+            SafeBeginInvoke(_statusStrip, () =>
             {
-                if (_statusStrip.IsDisposed) return;
+                if (_statusStrip.IsDisposed || this.IsDisposed) return;
                 _lblStatusState.Text = $"State: {state}";
                 _lblStatusPos.Text = $"Pos: {pos.X:F3}, {pos.Y:F3}";
-                _workbench.LaserPosition = pos;
+                if (_workbench != null && !_workbench.IsDisposed)
+                    _workbench.LaserPosition = pos;
             });
         };
+        SerialInterface.Instance.StatusReceived += _onSerialStatusReceived;
 
         if (_workbench != null)
         {
             _workbench.MousePositionChanged += (pos) =>
             {
-                if (this.IsDisposed || this.Disposing || !this.IsHandleCreated) return;
-                this.BeginInvoke(() => { if (!this.IsDisposed) _lblMousePos.Text = $"Mouse: {pos.X:F2}, {pos.Y:F2}"; });
+                SafeBeginInvoke(this, () => { if (!this.IsDisposed && !_statusStrip.IsDisposed) _lblMousePos.Text = $"Mouse: {pos.X:F2}, {pos.Y:F2}"; });
             };
         }
 
@@ -174,8 +174,7 @@ public partial class MainForm
 
         _jobRunner.ProgressChanged += (curr, total) =>
         {
-            if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
-            _statusStrip.BeginInvoke(() =>
+            SafeBeginInvoke(_statusStrip, () =>
             {
                 if (_statusStrip.IsDisposed) return;
                 _progressBar.Visible = true;
@@ -186,8 +185,7 @@ public partial class MainForm
 
         _jobRunner.JobCompleted += () =>
         {
-            if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
-            _statusStrip.BeginInvoke(() =>
+            SafeBeginInvoke(_statusStrip, () =>
             {
                 if (_statusStrip.IsDisposed) return;
                 _progressBar.Visible = false;
@@ -198,8 +196,7 @@ public partial class MainForm
 
         _jobRunner.JobFailed += (msg) =>
         {
-            if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
-            _statusStrip.BeginInvoke(() =>
+            SafeBeginInvoke(_statusStrip, () =>
             {
                 if (_statusStrip.IsDisposed) return;
                 _progressBar.Visible = false;
@@ -210,8 +207,7 @@ public partial class MainForm
 
         _jobRunner.JobStopped += () =>
         {
-            if (_statusStrip.IsDisposed || _statusStrip.Disposing || !_statusStrip.IsHandleCreated) return;
-            _statusStrip.BeginInvoke(() =>
+            SafeBeginInvoke(_statusStrip, () =>
             {
                 if (_statusStrip.IsDisposed) return;
                 _progressBar.Visible = false;

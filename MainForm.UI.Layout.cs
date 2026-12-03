@@ -185,8 +185,15 @@ public partial class MainForm
             toolMenu.DropDownItems.Add(new ToolStripSeparator());
             toolMenu.DropDownItems.Add("Camera Settings...", null, (s, e) =>
             {
-                var frm = new CameraSettingsForm();
-                frm.Show(this);
+                if (_cameraSettingsForm == null || _cameraSettingsForm.IsDisposed)
+                {
+                    _cameraSettingsForm = new CameraSettingsForm();
+                }
+                if (!_cameraSettingsForm.Visible)
+                {
+                    _cameraSettingsForm.Show(this);
+                }
+                _cameraSettingsForm.BringToFront();
             });
 
             toolMenu.DropDownItems.Add("Stop Camera", null, async (s, e) =>
@@ -703,32 +710,37 @@ public partial class MainForm
             };
             _logTimer.Start();
 
-            SerialInterface.Instance.LineReceived += (line) => 
+            _onSerialLineReceivedLog = (line) =>
             {
-                if (txtLog.IsDisposed) return;
+                if (this.IsDisposed || this.Disposing || txtLog.IsDisposed) return;
                 string logMsg = line.Contains("error:") ? $"< {line} (Error)\n" : $"< {line}\n";
                 _logBuffer.Enqueue(logMsg);
             };
+            SerialInterface.Instance.LineReceived += _onSerialLineReceivedLog;
 
-            SerialInterface.Instance.LineSent += (line) =>
+            _onSerialLineSentLog = (line) =>
             {
-                if (txtLog.IsDisposed) return;
+                if (this.IsDisposed || this.Disposing || txtLog.IsDisposed) return;
                 _logBuffer.Enqueue($">> {line}\n");
             };
+            SerialInterface.Instance.LineSent += _onSerialLineSentLog;
 
-            SerialInterface.Instance.BufferLimitsReceived += (planner, rx) =>
+            _onSerialBufferLimits = (planner, rx) =>
             {
+                 if (this.IsDisposed || this.Disposing) return;
                  if (SerialInterface.Instance.MachineState != "Idle") return;
 
                  if (_jobRunner.MaxPlannerBlocks != planner)
                  {
                      _jobRunner.MaxPlannerBlocks = planner;
-                     if (!txtLog.IsDisposed)
+                     SafeBeginInvoke(txtLog, () =>
                      {
-                          txtLog.BeginInvoke(() => txtLog.AppendText($"[INFO] Flow Control: Planner Blocks = {planner}, Rx Bytes = {rx}\n"));
-                     }
+                         if (!txtLog.IsDisposed)
+                             txtLog.AppendText($"[INFO] Flow Control: Planner Blocks = {planner}, Rx Bytes = {rx}\n");
+                     });
                  }
             };
+            SerialInterface.Instance.BufferLimitsReceived += _onSerialBufferLimits;
 
             rightSplit.Panel1.Controls.Add(_rightTabControl);
             
@@ -785,11 +797,13 @@ public partial class MainForm
                 }
             };
 
-            ProjectState.Instance.PropertyChanged += (s, e) => 
+            _onProjectPropertyChanged = (s, e) =>
             {
+                if (this.IsDisposed || this.Disposing) return;
                 if (e.PropertyName == nameof(ProjectState.SelectedObject) || e.PropertyName == nameof(ProjectState.SelectedObjects))
                      UpdateSelectedObjects();
             };
+            ProjectState.Instance.PropertyChanged += _onProjectPropertyChanged;
 
             _controlPanel = new GroupBox
             {

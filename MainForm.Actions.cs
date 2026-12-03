@@ -361,6 +361,7 @@ public partial class MainForm
 
     public bool UpdateSelectedObjects(bool updateListSelection = true)
     {
+        if (this.IsDisposed || this.Disposing) return false;
         var sel = ProjectState.Instance.SelectedObjects;
         
         _isUpdatingUI = true;

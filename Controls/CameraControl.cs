@@ -290,10 +290,15 @@ namespace grbl_burn_em.Controls
 
         private void UpdateEmulatorButtonState()
         {
-            if (IsDisposed || Disposing) return;
+            if (IsDisposed || Disposing || _btnConnectEmu == null || _btnConnectEmu.IsDisposed) return;
             if (InvokeRequired)
             {
-                if (IsHandleCreated) BeginInvoke(new Action(UpdateEmulatorButtonState));
+                if (IsHandleCreated)
+                {
+                    try { BeginInvoke(new Action(UpdateEmulatorButtonState)); }
+                    catch (ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
+                }
                 return;
             }
             var connected = SerialInterface.Instance.IsConnected;
@@ -527,12 +532,14 @@ namespace grbl_burn_em.Controls
 
         private void OnFrameReceived(Bitmap frame)
         {
-            if (!_chkOverlay.Checked)
+            if (this.IsDisposed || this.Disposing || !this.IsHandleCreated ||
+                _chkOverlay == null || _chkOverlay.IsDisposed || !_chkOverlay.Checked)
             {
                 frame.Dispose();
                 return;
             }
 
+            Bitmap? ownedFrame = frame;
             try
             {
                 var store = CameraManager.Instance.CalibrationStore;
@@ -543,52 +550,75 @@ namespace grbl_burn_em.Controls
                 {
                     if (Environment.TickCount64 - _lastOverlayProcessMs < 150)
                     {
-                        frame.Dispose();
+                        ownedFrame.Dispose();
+                        ownedFrame = null;
                         return;
                     }
                     _lastOverlayProcessMs = Environment.TickCount64;
 
                     if (!CameraOverlayMapper.TryCreateRectifiedOverlay(
-                            frame, store.Registration!.Homography,
+                            ownedFrame, store.Registration!.Homography,
                             out var rectified, out var worldPos, out var worldSize,
                             store.HasIntrinsics ? store.Intrinsics : null))
                     {
-                        frame.Dispose();
+                        ownedFrame.Dispose();
+                        ownedFrame = null;
                         return;
                     }
 
-                    this.BeginInvoke(new Action(() =>
+                    ownedFrame.Dispose();
+                    ownedFrame = null;
+
+                    if (this.IsDisposed || this.Disposing || !this.IsHandleCreated)
                     {
-                        var wb = GetWorkbench();
-                        if (wb != null && !_chkOverlay.IsDisposed)
+                        rectified.Dispose();
+                        return;
+                    }
+
+                    try
+                    {
+                        this.BeginInvoke(new Action(() =>
                         {
-                            var old = wb.OverlayImage;
-                            wb.OverlayImage = rectified;
-                            wb.OverlayImageOpacity = config.CameraOverlayOpacity;
-                            wb.OverlayImagePosition = worldPos;
-                            wb.OverlayImageSize = worldSize;
-                            wb.OverlayIsRectified = true;
-                            wb.Invalidate();
-                            old?.Dispose();
-                        }
-                        else
-                        {
-                            rectified.Dispose();
-                        }
-                    }));
-                    frame.Dispose();
+                            if (this.IsDisposed || this.Disposing || _chkOverlay.IsDisposed)
+                            {
+                                rectified.Dispose();
+                                return;
+                            }
+                            var wb = GetWorkbench();
+                            if (wb != null && !wb.IsDisposed && !wb.Disposing)
+                            {
+                                var old = wb.OverlayImage;
+                                wb.OverlayImage = rectified;
+                                wb.OverlayImageOpacity = config.CameraOverlayOpacity;
+                                wb.OverlayImagePosition = worldPos;
+                                wb.OverlayImageSize = worldSize;
+                                wb.OverlayIsRectified = true;
+                                wb.Invalidate();
+                                old?.Dispose();
+                            }
+                            else
+                            {
+                                rectified.Dispose();
+                            }
+                        }));
+                    }
+                    catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+                    {
+                        rectified.Dispose();
+                    }
                     return;
                 }
 
                 PointF overlayPos = new PointF(config.CameraOverlayX, config.CameraOverlayY);
                 SizeF overlaySize = new SizeF(config.CameraOverlayWidth, config.CameraOverlayHeight);
-                Bitmap displayFrame = frame;
+                Bitmap displayFrame = ownedFrame;
 
                 if (store.HasIntrinsics)
                 {
                     if (Environment.TickCount64 - _lastOverlayProcessMs < 100)
                     {
-                        frame.Dispose();
+                        ownedFrame.Dispose();
+                        ownedFrame = null;
                         return;
                     }
                     _lastOverlayProcessMs = Environment.TickCount64;
@@ -603,7 +633,7 @@ namespace grbl_burn_em.Controls
                         if (config.CameraIsMounted && store.HasOffset && effectiveZ > 0)
                         {
                             var (fovW, fovH, shiftX, shiftY) = CameraCalibrationEngine.ComputeScanGeometry(
-                                intrinsics, effectiveZ, frame.Width, frame.Height);
+                                intrinsics, effectiveZ, ownedFrame.Width, ownedFrame.Height);
                             var headPos = SerialInterface.Instance.MachinePosition;
                             float camX = headPos.X + store.Offset!.OffsetX + shiftX;
                             float camY = headPos.Y + store.Offset.OffsetY + shiftY;
@@ -611,45 +641,67 @@ namespace grbl_burn_em.Controls
                             overlaySize = new SizeF(fovW, fovH);
                         }
 
-                        var scaled = CameraCalibrationEngine.ScaleIntrinsics(intrinsics, frame.Width, frame.Height);
-                        using var undistorted = CameraManager.Instance.UndistortFrame(frame);
-                        frame.Dispose();
+                        var scaled = CameraCalibrationEngine.ScaleIntrinsics(intrinsics, ownedFrame.Width, ownedFrame.Height);
+                        using var undistorted = CameraManager.Instance.UndistortFrame(ownedFrame);
+                        ownedFrame.Dispose();
+                        ownedFrame = null;
                         displayFrame = CameraCalibrationEngine.CreateScanFrame(undistorted, scaled, featherFraction: 0f);
+                        ownedFrame = displayFrame;
                     }
                 }
 
-                this.BeginInvoke(new Action(() =>
+                if (this.IsDisposed || this.Disposing || !this.IsHandleCreated)
                 {
-                    var wb = GetWorkbench();
-                    if (wb != null && !_chkOverlay.IsDisposed)
+                    ownedFrame.Dispose();
+                    ownedFrame = null;
+                    return;
+                }
+
+                ownedFrame = null; // Ownership passes to the BeginInvoke callback (or catch below).
+                try
+                {
+                    this.BeginInvoke(new Action(() =>
                     {
-                        // Prevent fighting over the same frame if multiple controls are open
-                        if (wb.OverlayImage == displayFrame)
+                        if (this.IsDisposed || this.Disposing || _chkOverlay.IsDisposed)
                         {
+                            displayFrame.Dispose();
                             return;
                         }
+                        var wb = GetWorkbench();
+                        if (wb != null && !wb.IsDisposed && !wb.Disposing)
+                        {
+                            // Prevent fighting over the same frame if multiple controls are open
+                            if (wb.OverlayImage == displayFrame)
+                            {
+                                return;
+                            }
 
-                        var old = wb.OverlayImage;
-                        wb.OverlayImage = displayFrame;
+                            var old = wb.OverlayImage;
+                            wb.OverlayImage = displayFrame;
 
-                        wb.OverlayImageOpacity = config.CameraOverlayOpacity;
-                        wb.OverlayImagePosition = overlayPos;
-                        wb.OverlayImageSize = overlaySize;
-                        wb.OverlayIsRectified = false;
+                            wb.OverlayImageOpacity = config.CameraOverlayOpacity;
+                            wb.OverlayImagePosition = overlayPos;
+                            wb.OverlayImageSize = overlaySize;
+                            wb.OverlayIsRectified = false;
 
-                        wb.Invalidate();
-                        old?.Dispose();
-                    }
-                    else
-                    {
-                        displayFrame.Dispose();
-                    }
-                }));
+                            wb.Invalidate();
+                            old?.Dispose();
+                        }
+                        else
+                        {
+                            displayFrame.Dispose();
+                        }
+                    }));
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+                {
+                    displayFrame.Dispose();
+                }
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Overlay Update Error: {ex.Message}");
-                frame.Dispose();
+                ownedFrame?.Dispose();
             }
         }
         
@@ -696,53 +748,51 @@ namespace grbl_burn_em.Controls
 
         private void OnCameraStopped()
         {
-             // Clear overlay when camera stops
-             if (this.InvokeRequired)
-             {
-                 this.Invoke(new Action(OnCameraStopped));
-                 return;
-             }
-             
-             _btnStartStop.Text = "Start Camera";
-             _btnStartStop.BackColor = Color.LightGreen;
-             
-             var wb = GetWorkbench();
-             if (wb != null)
-             {
-                 var old = wb.OverlayImage;
-                 wb.OverlayImage = null;
-                 old?.Dispose();
-                 wb.Invalidate();
-             }
+            if (this.IsDisposed || this.Disposing || !this.IsHandleCreated) return;
+
+            // Clear overlay when camera stops (never block synchronously on Invoke)
+            if (this.InvokeRequired)
+            {
+                try
+                {
+                    this.BeginInvoke(new Action(OnCameraStopped));
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+                {
+                }
+                return;
+            }
+
+            if (this.IsDisposed || this.Disposing || _btnStartStop.IsDisposed) return;
+
+            _btnStartStop.Text = "Start Camera";
+            _btnStartStop.BackColor = Color.LightGreen;
+
+            var wb = GetWorkbench();
+            if (wb != null && !wb.IsDisposed && !wb.Disposing)
+            {
+                var old = wb.OverlayImage;
+                wb.OverlayImage = null;
+                old?.Dispose();
+                wb.Invalidate();
+            }
         }
 
         private WorkbenchControl? GetWorkbench()
         {
-            // Hacky way to find WorkbenchControl if we are not injected with it.
-            // We can access MainForm.Instance
-            // But MainForm doesn't expose Workbench directly as public? 
-            // It is private _workbench.
-            // We need to modify MainForm to expose it or pass it.
-            
-            // Let's assume we can get it via Controls search or modify MainForm.
-            // For now, let's look at MainForm again.
-            // It has `private WorkbenchControl _workbench`.
-            // Modifying MainForm to expose it is cleaner.
-            
-            if (MainForm.Instance.Controls.Find("WorkbenchControl", true).FirstOrDefault() is WorkbenchControl wb)
+            var main = MainForm.ActiveInstance;
+            if (main == null) return null;
+
+            if (main.Controls.Find("WorkbenchControl", true).FirstOrDefault() is WorkbenchControl wb &&
+                !wb.IsDisposed && !wb.Disposing)
             {
                 return wb;
             }
-            // Fallback: iterate controls of main form
-             foreach(Control c in MainForm.Instance.Controls)
-             {
-                 if (c is WorkbenchControl w) return w;
-                 // It might be inside a Container?
-                 // Workbench is Dock Style Fill in Form? Or inside a panel?
-                 // Setup layout shows `this.Controls.Add(_workbench)`. Wait.
-                 // Verify SetupCustomLayout in MainForm.
-             }
-             return null;
+            foreach (Control c in main.Controls)
+            {
+                if (c is WorkbenchControl w && !w.IsDisposed && !w.Disposing) return w;
+            }
+            return null;
         }
 
         protected override void Dispose(bool disposing)

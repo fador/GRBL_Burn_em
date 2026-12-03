@@ -13,7 +13,7 @@ using System.Windows.Forms;
 
 namespace grbl_burn_em.Data;
 
-public class JobRunner
+public class JobRunner : IDisposable
 {
     private List<string> _gcodeLines = new List<string>();
     private int _currentLineIndex = 0;
@@ -47,12 +47,38 @@ public class JobRunner
     public bool IsPaused => _isPaused;
 
     private bool _laserModeWarned;
+    private bool _disposed;
+    private readonly Action<string, PointF> _onStatusReceived;
 
     public JobRunner()
     {
+        _onStatusReceived = (s, p) => _lastStatusTicks = Environment.TickCount64;
         SerialInterface.Instance.LineReceived += OnSerialLineReceived;
-        SerialInterface.Instance.StatusReceived += (s, p) => _lastStatusTicks = Environment.TickCount64;
+        SerialInterface.Instance.StatusReceived += _onStatusReceived;
         SerialInterface.Instance.ConnectionStatusChanged += OnConnectionStatusChanged;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        SerialInterface.Instance.LineReceived -= OnSerialLineReceived;
+        SerialInterface.Instance.StatusReceived -= _onStatusReceived;
+        SerialInterface.Instance.ConnectionStatusChanged -= OnConnectionStatusChanged;
+
+        CancellationTokenSource? cts;
+        lock (_runnerLock)
+        {
+            _isRunning = false;
+            _isPaused = false;
+            cts = _cts;
+            _cts = null;
+        }
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
     }
 
     private readonly object _runnerLock = new object();
@@ -114,15 +140,24 @@ public class JobRunner
         if (!SerialInterface.Instance.LaserModeEnabled && !_laserModeWarned)
         {
             _laserModeWarned = true;
-            var main = Application.OpenForms.Cast<Form>().FirstOrDefault(f => f.Visible);
+            var main = Application.OpenForms.Cast<Form>().FirstOrDefault(f => f.Visible && !f.IsDisposed && !f.Disposing);
             Action warn = () => MessageBox.Show(
                 main,
                 "GRBL laser mode ($32=1) is not enabled (or not confirmed by the machine).\n\n" +
                 "During feed hold the laser may stay ON at its current power, burning in place.\n" +
                 "Enable laser mode on the controller: send '$32=1' (requires PWM output).",
                 "Laser Safety Warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            if (main != null && main.InvokeRequired) main.BeginInvoke(warn);
-            else if (main != null) main.Invoke(warn);
+            if (main != null && !main.IsDisposed && !main.Disposing && main.IsHandleCreated)
+            {
+                if (main.InvokeRequired)
+                {
+                    try { main.BeginInvoke(warn); } catch { }
+                }
+                else
+                {
+                    warn();
+                }
+            }
             else warn();
         }
     }
@@ -221,12 +256,21 @@ public class JobRunner
                 Stop();
                 string alarmCode = line.Substring(line.IndexOf(':') + 1);
                 string msg = GrblErrors.GetAlarmMessage(alarmCode);
-                var main = Application.OpenForms.Cast<Form>().FirstOrDefault(f => f.Visible);
+                var main = Application.OpenForms.Cast<Form>().FirstOrDefault(f => f.Visible && !f.IsDisposed && !f.Disposing);
                 Action show = () => MessageBox.Show(
                     main,
                     $"Machine Alarm: {line}\n{msg}", "Alarm", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                if (main != null && main.InvokeRequired) main.BeginInvoke(show);
-                else if (main != null) main.Invoke(show);
+                if (main != null && !main.IsDisposed && !main.Disposing && main.IsHandleCreated)
+                {
+                    if (main.InvokeRequired)
+                    {
+                        try { main.BeginInvoke(show); } catch { }
+                    }
+                    else
+                    {
+                        show();
+                    }
+                }
                 else Task.Run(show);
             }
         }

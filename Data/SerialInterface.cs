@@ -37,6 +37,7 @@ public class SerialInterface
     public bool LaserModeEnabled { get; private set; }
 
     private readonly object _rxLock = new object();
+    private readonly object _disconnectLock = new object();
     private StringBuilder _rxBuffer = new StringBuilder();
     public event Action<int, int>? BufferLimitsReceived;
 
@@ -124,15 +125,18 @@ public class SerialInterface
             string host = parts[0];
             int port = parts.Length > 1 ? int.Parse(parts[1]) : 2345;
             
-            _tcpClient = new TcpClient();
-            _tcpClient.Connect(host, port);
-            _netStream = _tcpClient.GetStream();
+            var client = new TcpClient();
+            client.SendTimeout = 500;
+            client.Connect(host, port);
+            var stream = client.GetStream();
+            _tcpClient = client;
+            _netStream = stream;
             
             ConnectionStatusChanged?.Invoke(true);
             StartPolling();
             
             // Start Read Loop
-            Task.Run(TcpReadLoop);
+            Task.Run(() => TcpReadLoop(client, stream));
             
             // Initialize Grbl
             Write("\u0018");
@@ -149,14 +153,14 @@ public class SerialInterface
         }
     }
 
-    private async Task TcpReadLoop()
+    private async Task TcpReadLoop(TcpClient client, NetworkStream stream)
     {
         byte[] buffer = new byte[4096];
-        while (IsConnected && _netStream != null)
+        while (ReferenceEquals(_tcpClient, client) && client.Connected)
         {
             try
             {
-                int bytesRead = await _netStream.ReadAsync(buffer, 0, buffer.Length);
+                int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
                 if (bytesRead == 0) break; // Disconnected
                 
                 string data = Encoding.ASCII.GetString(buffer, 0, bytesRead);
@@ -164,53 +168,99 @@ public class SerialInterface
             }
             catch { break; }
         }
-        Disconnect();
+        if (ReferenceEquals(_tcpClient, client))
+        {
+            Disconnect();
+        }
     }
 
     public void Disconnect()
     {
-        StopPolling();
+        bool wasConnected;
+        SerialPortStream? portToClose = null;
+        TcpClient? tcpToClose = null;
+        NetworkStream? streamToClose = null;
 
-        // Best-effort safety stop before closing an active connection
-        if (IsConnected)
+        lock (_disconnectLock)
         {
-            try
-            {
-                Write("M5\n");
-                Write("\u0018");
-            }
-            catch { }
-        }
+            StopPolling();
+            wasConnected = IsConnected;
 
-        if (_serialPort != null)
-        {
-            try
+            // Best-effort safety stop before closing an active connection
+            if (wasConnected)
             {
-                if (_serialPort.IsOpen) _serialPort.Close();
-                _serialPort.Dispose();
+                try
+                {
+                    Write("M5\n");
+                    Write("\u0018");
+                }
+                catch { }
             }
-            catch { }
-            finally
+
+            if (_serialPort != null && (_serialPort.IsOpen || wasConnected))
             {
+                portToClose = _serialPort;
                 _serialPort = null;
             }
-        }
-        if (_tcpClient != null)
-        {
-            try 
+
+            if (_tcpClient != null || _netStream != null)
             {
-                _tcpClient.Close();
+                tcpToClose = _tcpClient;
+                streamToClose = _netStream;
                 _tcpClient = null;
                 _netStream = null;
-            } catch {}
+            }
+
+            LaserModeEnabled = false;
+            lock (_rxLock)
+            {
+                _rxBuffer.Clear();
+            }
         }
 
-        LaserModeEnabled = false;
-        lock (_rxLock)
+        if (portToClose != null)
         {
-            _rxBuffer.Clear();
+            try
+            {
+                portToClose.DataReceived -= _serialPort_DataReceived;
+                if (portToClose.IsOpen) portToClose.Close();
+                portToClose.Dispose();
+            }
+            catch { }
         }
-        ConnectionStatusChanged?.Invoke(false);
+
+        if (streamToClose != null)
+        {
+            try
+            {
+                streamToClose.Close();
+                streamToClose.Dispose();
+            }
+            catch { }
+        }
+
+        if (tcpToClose != null)
+        {
+            try
+            {
+                tcpToClose.Close();
+                tcpToClose.Dispose();
+            }
+            catch { }
+        }
+
+        if (wasConnected)
+        {
+            var handler = ConnectionStatusChanged;
+            if (handler != null)
+            {
+                foreach (Action<bool> sub in handler.GetInvocationList())
+                {
+                    try { sub(false); }
+                    catch (Exception ex) { Debug.WriteLine($"ConnectionStatusChanged handler error: {ex.Message}"); }
+                }
+            }
+        }
     }
 
     public void StartPolling()
@@ -245,13 +295,15 @@ public class SerialInterface
         { 
              lock (_writeLock)
              {
-                 if (_serialPort != null && _serialPort.IsOpen)
-                     _serialPort.Write(data);
-                 else if (_netStream != null)
+                 var sp = _serialPort;
+                 var ns = _netStream;
+                 if (sp != null && sp.IsOpen)
+                     sp.Write(data);
+                 else if (ns != null)
                  {
                      byte[] bytes = Encoding.ASCII.GetBytes(data);
-                     _netStream.Write(bytes, 0, bytes.Length);
-                     _netStream.Flush();
+                     ns.Write(bytes, 0, bytes.Length);
+                     ns.Flush();
                  }
              }
              if(data.Trim() != "?" && data != "\u0018") LineSent?.Invoke(data.Trim());

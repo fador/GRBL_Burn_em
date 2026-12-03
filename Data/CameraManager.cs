@@ -199,38 +199,69 @@ namespace grbl_burn_em.Data
             }
         }
 
+        public async Task StartEmulatorCameraAsync(string host, int port)
+        {
+            if (_isRunning) await StopCameraAsync().ConfigureAwait(false);
+            StartEmulatorCamera(host, port);
+        }
+
         private void StartEmulatorCamera(string host, int port)
         {
             _isEmulatorCamera = true;
             _isRunning = true;
-            _emulatorCts?.Cancel();
-            _emulatorCts?.Dispose();
             var cts = new CancellationTokenSource();
-            _emulatorCts = cts;
+            var oldCts = Interlocked.Exchange(ref _emulatorCts, cts);
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+                try { oldCts.Dispose(); } catch { }
+            }
             _ = Task.Run(() => RunEmulatorLoopAsync(host, port, cts.Token), cts.Token);
+        }
+
+        private static async Task<bool> ReadExactlyAsync(NetworkStream stream, byte[] buffer, CancellationToken token)
+        {
+            int offset = 0;
+            while (offset < buffer.Length)
+            {
+                int read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), token).ConfigureAwait(false);
+                if (read <= 0) return false;
+                offset += read;
+            }
+            return true;
         }
 
         private async Task RunEmulatorLoopAsync(string host, int port, CancellationToken token)
         {
+            byte[] snapCmd = new[] { (byte)'S' };
+            byte[] lenBuf = new byte[4];
+
             while (_isRunning && !token.IsCancellationRequested)
             {
                 try
                 {
                     using var client = new TcpClient();
+                    client.ReceiveTimeout = 2000;
+                    client.SendTimeout = 2000;
+                    using var cancelReg = token.Register(() => { try { client.Close(); } catch { } });
                     await client.ConnectAsync(host, port, token).ConfigureAwait(false);
                     using var stream = client.GetStream();
-                    using var writer = new BinaryWriter(stream);
-                    using var reader = new BinaryReader(stream);
 
                     while (_isRunning && !token.IsCancellationRequested && client.Connected)
                     {
-                        writer.Write((byte)'S');
-                        writer.Flush();
+                        await stream.WriteAsync(snapCmd, token).ConfigureAwait(false);
+                        await stream.FlushAsync(token).ConfigureAwait(false);
 
-                        int len = reader.ReadInt32();
-                        if (len > 0)
+                        if (!await ReadExactlyAsync(stream, lenBuf, token).ConfigureAwait(false))
+                            break;
+
+                        int len = BitConverter.ToInt32(lenBuf, 0);
+                        if (len > 0 && len <= 50 * 1024 * 1024)
                         {
-                            byte[] data = reader.ReadBytes(len);
+                            byte[] data = new byte[len];
+                            if (!await ReadExactlyAsync(stream, data, token).ConfigureAwait(false))
+                                break;
+
                             Bitmap bmp;
                             using (var ms = new MemoryStream(data))
                             using (var temp = new Bitmap(ms))
@@ -242,6 +273,10 @@ namespace grbl_burn_em.Data
                             LastFrameHeight = bmp.Height;
                             DispatchFrame(bmp);
                         }
+                        else if (len < 0)
+                        {
+                            break;
+                        }
 
                         await Task.Delay(33, token).ConfigureAwait(false);
                     }
@@ -252,6 +287,7 @@ namespace grbl_burn_em.Data
                 }
                 catch (Exception ex)
                 {
+                    if (!_isRunning || token.IsCancellationRequested) break;
                     System.Diagnostics.Debug.WriteLine($"NetCam Error: {ex.Message}");
                     try { await Task.Delay(1000, token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { break; }
@@ -403,31 +439,59 @@ namespace grbl_burn_em.Data
         {
             _isRunning = false;
             _isEmulatorCamera = false;
-            _emulatorCts?.Cancel();
-            _emulatorCts?.Dispose();
-            _emulatorCts = null;
-            
-            if (_frameReader != null)
+
+            var cts = Interlocked.Exchange(ref _emulatorCts, null);
+            if (cts != null)
             {
-                _frameReader.FrameArrived -= OnFrameArrived;
-                await _frameReader.StopAsync().AsTask().ConfigureAwait(false); // Await outside lock
-                _frameReader.Dispose();
-                _frameReader = null;
+                try { cts.Cancel(); } catch { }
+                try { cts.Dispose(); } catch { }
             }
-            
-            if (_mediaCapture != null)
+
+            var reader = Interlocked.Exchange(ref _frameReader, null);
+            if (reader != null)
             {
-                _mediaCapture.Dispose();
-                _mediaCapture = null;
+                reader.FrameArrived -= OnFrameArrived;
+                try
+                {
+                    var stopTask = reader.StopAsync().AsTask();
+                    await Task.WhenAny(stopTask, Task.Delay(1500)).ConfigureAwait(false);
+                }
+                catch { }
+                try { reader.Dispose(); } catch { }
             }
-            
-            CameraStopped?.Invoke();
+
+            var capture = Interlocked.Exchange(ref _mediaCapture, null);
+            if (capture != null)
+            {
+                try { capture.Dispose(); } catch { }
+            }
+
+            var stopped = CameraStopped;
+            if (stopped != null)
+            {
+                foreach (Action handler in stopped.GetInvocationList())
+                {
+                    try { handler(); }
+                    catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"CameraStopped handler error: {ex.Message}"); }
+                }
+            }
         }
 
         public void StopCamera()
         {
-             // Sync wrapper safe from UI thread
-             Task.Run(() => StopCameraAsync()).GetAwaiter().GetResult();
+            // Mark stopped and signal cancellation immediately so sync exit cannot stall.
+            _isRunning = false;
+            _isEmulatorCamera = false;
+            try { _emulatorCts?.Cancel(); } catch { }
+
+            try
+            {
+                Task.Run(() => StopCameraAsync()).Wait(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"StopCamera error: {ex.Message}");
+            }
         }
         
 

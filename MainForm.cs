@@ -16,6 +16,10 @@ public partial class MainForm : Form
 {
     private static MainForm? _instance;
     public static MainForm Instance => _instance ??= new MainForm();
+    public static MainForm? ActiveInstance =>
+        (_instance != null && !_instance.IsDisposed && !_instance.Disposing)
+            ? _instance
+            : Application.OpenForms.OfType<MainForm>().FirstOrDefault(f => !f.IsDisposed && !f.Disposing);
 
     private WorkbenchControl _workbench = null!;
     private TabControl _rightTabControl = null!;
@@ -72,10 +76,82 @@ public partial class MainForm : Form
     private List<(string Name, Action<LaserObject> Action)> _pluginContextActions = new();
     private List<IGCodeGenerator> _gcodeGenerators = new();
 
+    // Owned child forms & singleton subscriptions
+    private Forms.CameraSettingsForm? _cameraSettingsForm;
+    private Action<string>? _onSerialLineReceivedLog;
+    private Action<string>? _onSerialLineSentLog;
+    private Action<int, int>? _onSerialBufferLimits;
+    private Action<bool>? _onSerialConnectionChanged;
+    private Action<string>? _onSerialLineReceivedLimits;
+    private Action<string, PointF>? _onSerialStatusReceived;
+    private System.ComponentModel.PropertyChangedEventHandler? _onProjectPropertyChanged;
+
     public MainForm()
     {
         InitializeComponent();
         SetupCustomLayout();
+    }
+
+    private static void SafeBeginInvoke(Control? control, Action action)
+    {
+        if (control == null || control.IsDisposed || control.Disposing || !control.IsHandleCreated) return;
+        try
+        {
+            control.BeginInvoke(action);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+        }
+    }
+
+    private void UnsubscribeSingletonEvents()
+    {
+        if (_onSerialLineReceivedLog != null)
+        {
+            SerialInterface.Instance.LineReceived -= _onSerialLineReceivedLog;
+            _onSerialLineReceivedLog = null;
+        }
+        if (_onSerialLineSentLog != null)
+        {
+            SerialInterface.Instance.LineSent -= _onSerialLineSentLog;
+            _onSerialLineSentLog = null;
+        }
+        if (_onSerialBufferLimits != null)
+        {
+            SerialInterface.Instance.BufferLimitsReceived -= _onSerialBufferLimits;
+            _onSerialBufferLimits = null;
+        }
+        if (_onSerialConnectionChanged != null)
+        {
+            SerialInterface.Instance.ConnectionStatusChanged -= _onSerialConnectionChanged;
+            _onSerialConnectionChanged = null;
+        }
+        if (_onSerialLineReceivedLimits != null)
+        {
+            SerialInterface.Instance.LineReceived -= _onSerialLineReceivedLimits;
+            _onSerialLineReceivedLimits = null;
+        }
+        if (_onSerialStatusReceived != null)
+        {
+            SerialInterface.Instance.StatusReceived -= _onSerialStatusReceived;
+            _onSerialStatusReceived = null;
+        }
+        if (_onProjectPropertyChanged != null)
+        {
+            ProjectState.Instance.PropertyChanged -= _onProjectPropertyChanged;
+            _onProjectPropertyChanged = null;
+        }
+    }
+
+    private void CloseAndDisposeCameraSettingsForm()
+    {
+        var frm = _cameraSettingsForm;
+        _cameraSettingsForm = null;
+        if (frm != null && !frm.IsDisposed)
+        {
+            try { frm.ForceClose(); } catch { }
+            try { frm.Dispose(); } catch { }
+        }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -98,11 +174,15 @@ public partial class MainForm : Form
                 _jobRunner.Stop();
             }
         }
-        SerialInterface.Instance.Disconnect();
-        try { CameraManager.Instance.StopCamera(); } catch { }
+
+        UnsubscribeSingletonEvents();
+        CloseAndDisposeCameraSettingsForm();
         _logTimer?.Stop();
         _logTimer?.Dispose();
         _toolTip?.Dispose();
+
+        SerialInterface.Instance.Disconnect();
+        try { CameraManager.Instance.StopCamera(); } catch { }
 
         try
         {

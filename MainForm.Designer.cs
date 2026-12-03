@@ -4,7 +4,7 @@
  *
  * This file is part of the GRBL Burn'Em laser control software
  */
-﻿namespace grbl_burn_em;
+namespace grbl_burn_em;
 
 partial class MainForm
 {
@@ -19,9 +19,22 @@ partial class MainForm
     /// <param name="disposing">true if managed resources should be disposed; otherwise, false.</param>
     protected override void Dispose(bool disposing)
     {
-        if (disposing && (components != null))
+        if (disposing)
         {
-            components.Dispose();
+            UnsubscribeSingletonEvents();
+            CloseAndDisposeCameraSettingsForm();
+            _logTimer?.Stop();
+            _logTimer?.Dispose();
+            _toolTip?.Dispose();
+            _jobRunner?.Dispose();
+            if (ReferenceEquals(_instance, this))
+            {
+                _instance = null;
+            }
+            if (components != null)
+            {
+                components.Dispose();
+            }
         }
         base.Dispose(disposing);
     }

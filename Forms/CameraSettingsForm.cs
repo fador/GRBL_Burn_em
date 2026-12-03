@@ -13,10 +13,20 @@ namespace grbl_burn_em.Forms
     public class CameraSettingsForm : Form
     {
         private CameraControl _cameraControl = null!;
+        private bool _forceClose;
 
         public CameraSettingsForm()
         {
             InitializeComponent();
+        }
+
+        public void ForceClose()
+        {
+            _forceClose = true;
+            if (!IsDisposed)
+            {
+                Close();
+            }
         }
 
         private void InitializeComponent()
@@ -33,14 +43,13 @@ namespace grbl_burn_em.Forms
             
             this.Controls.Add(_cameraControl);
             
-            // Handle closing - maybe hide instead of close?
-            // For now, let it close and we create new one on open, or Singleton form?
-            // Singleton form is better to keep state (device selection).
+            // Handle closing - hide on user close to preserve settings while open;
+            // MainForm disposes it explicitly via ForceClose() on application exit.
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (e.CloseReason == CloseReason.UserClosing)
+            if (e.CloseReason == CloseReason.UserClosing && !_forceClose)
             {
                 e.Cancel = true;
                 this.Hide();
